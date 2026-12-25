@@ -34,6 +34,7 @@ fn embedded(path: &str) -> Option<EmbeddedAsset> {
             html: false,
         },
         "/js/api.js" => text_asset(include_str!("../../../web/js/api.js"), "application/javascript; charset=utf-8", revalidate),
+        "/js/connection.js" => text_asset(include_str!("../../../web/js/connection.js"), "application/javascript; charset=utf-8", revalidate),
         "/js/core.js" => text_asset(include_str!("../../../web/js/core.js"), "application/javascript; charset=utf-8", revalidate),
         "/js/events.js" => text_asset(include_str!("../../../web/js/events.js"), "application/javascript; charset=utf-8", revalidate),
         "/js/sync.js" => text_asset(include_str!("../../../web/js/sync.js"), "application/javascript; charset=utf-8", revalidate),

@@ -11,6 +11,28 @@
 <body>
 
 <div class="gate" id="authGate" hidden>
+  <form class="gate-card" id="connectionForm" hidden autocomplete="off">
+    <div class="gate-logo">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+        <path d="M4 7h16M4 17h16M7 4v6m10 4v6"/><circle cx="7" cy="7" r="3"/><circle cx="17" cy="17" r="3"/>
+      </svg>
+    </div>
+    <h2>连接 t5d 后端</h2>
+    <p class="gate-sub" id="connectionSub">自动连接未在 1 秒内响应，请填写或修正后端地址</p>
+    <label class="fld" for="backendAddress">后端地址</label>
+    <input id="backendAddress" placeholder="127.0.0.1:10110 或 example.com:10110" autocapitalize="off" spellcheck="false" required>
+    <label class="fld" for="backendTls">TLS</label>
+    <select id="backendTls">
+      <option value="auto">自适应 TLS（默认）</option>
+      <option value="on">开启 TLS（HTTPS）</option>
+      <option value="off">关闭 TLS（HTTP）</option>
+    </select>
+    <div class="gate-msg" id="connectionMsg" role="alert"></div>
+    <button class="btn primary gate-btn" id="btnBackendConnect" type="submit">连接</button>
+    <button class="btn gate-btn" id="btnSameOrigin" type="button">重试同源连接</button>
+    <p class="gate-note">支持 ip:port、domain:port、domain 和 [IPv6]:port。不带端口时使用 TLS 标准端口。自适应模式在 HTTP 页面优先尝试 HTTPS，失败后回退 HTTP；HTTPS 页面始终使用 HTTPS。</p>
+  </form>
+
   <form class="gate-card" id="loginForm" autocomplete="on">
     <div class="gate-logo">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">

@@ -9,7 +9,7 @@ info:
     权威说明文档为仓库根目录《重构文档v0.1.md》（内容即 v1.0 实施基线），人类可读使用与运维指南见 `docs/API.md`。
 
     ## 通用约定
-    - Base URL：默认同源 `/api/v1`；跨源部署时由前端 `runtime-config.js` 的 `api_base_url` 提供完整前缀（例如 `https://api.example.com/api/v1`）。
+    - Base URL：默认同源 `/api/v1`；跨源部署时由前端 `runtime-config.js` 的 `api_base_url` 提供完整前缀（例如 `https://api.example.com/api/v1`）。前端启动探测与手动地址连接使用 1 秒总超时，TLS 默认自适应；手动连接成功后也可将完整前缀保存在浏览器本地。
     - `/healthz` 与 `/readyz` 位于源根路径，不在 `/api/v1` 下。
     - 成功 JSON 响应为 `application/json`（UTF-8 编码，`Content-Type` 与 OpenAPI content key 均为 `application/json`；客户端判断类型时匹配媒体类型，不要求带 `charset` 后缀）；错误为 RFC 9457 `application/problem+json`，客户端判断逻辑必须依据 `code` 与 `status`，`title`/`detail` 仅用于展示。
     - 对已存在的路径使用不支持的 HTTP 方法返回 405 `method_not_allowed`（`application/problem+json`）。

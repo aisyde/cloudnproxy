@@ -255,7 +255,7 @@ pub async fn start(ctrl: Controller) -> Result<ServerHandle, ApiError> {
         shutdown: shutdown_rx.clone(),
     };
     let app = build_router(state, cors);
-    ctrl.logs.info(format!("Web 管理面已监听 http://{local_addr}/api/v1"));
+    ctrl.logs.info(format!("t5d Web 地址: {local_addr} (http://{local_addr}/api/v1)"));
 
     let join = tokio::spawn(async move {
         let server = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())

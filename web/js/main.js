@@ -1,10 +1,13 @@
 import '../runtime-config.js';
 
 import api, { getToken, clearToken, getApiBase } from './api.js';
+import {
+  connectToBackend, restoreConnectionForm, useSameOrigin, validateAuthState,
+} from './connection.js';
 import { state, readStoredTheme } from './state.js';
 import { SyncController } from './sync.js';
 import { EventStreamManager } from './events.js';
-import { validatePassword } from './core.js';
+import { validatePassword, CONNECTION_PROBE_TIMEOUT_MS } from './core.js';
 import { $, toast, describeError } from './util.js';
 import { createOverviewView } from './views/overview.js';
 import { createNodesView } from './views/nodes.js';
@@ -22,9 +25,6 @@ export function applyThemeToDocument(theme) {
 export function initApp() {
   state.theme = readStoredTheme();
   applyThemeToDocument(state.theme);
-  try { getApiBase(); } catch (err) {
-    setTimeout(() => toast('API 地址配置无效：' + err.message, 6000), 50);
-  }
 
   const session = {
     generation: 0,
@@ -36,6 +36,7 @@ export function initApp() {
 
   let loginRateTimer = null;
   let booting = false;
+  let connecting = false;
 
   function gotoPage(page) {
     if (!PAGES.has(page)) return;
@@ -52,19 +53,43 @@ export function initApp() {
   function showGate(mode, message = '') {
     state.authMode = mode;
     if ($('authGate')) $('authGate').hidden = false;
+    if ($('connectionForm')) $('connectionForm').hidden = mode !== 'connect';
     if ($('loginForm')) $('loginForm').hidden = mode !== 'login';
     if ($('pwdForm')) $('pwdForm').hidden = mode !== 'password';
     document.body.classList.add('gated');
-    if (mode === 'login') {
+    if (mode === 'connect') {
+      if ($('connectionMsg')) $('connectionMsg').textContent = message;
+    } else if (mode === 'login') {
       if ($('loginMsg') && message) $('loginMsg').textContent = message;
       else if ($('loginMsg') && message === '') $('loginMsg').textContent = '';
     } else if ($('pwdMsg')) {
       $('pwdMsg').textContent = message || '请设置 8–128 位、非纯数字的新密码';
     }
     setTimeout(() => {
-      const target = mode === 'login' ? $('loginUser') : $('pwdNew');
+      const target = mode === 'connect' ? $('backendAddress') : mode === 'login' ? $('loginUser') : $('pwdNew');
       target?.focus?.();
     }, 30);
+  }
+
+  function showConnection(message = '') {
+    stopSession({ clearBusiness: true });
+    showGate('connect', message || '自动连接失败，请检查地址、端口和 TLS 设置');
+  }
+
+  function applyAuthState(pub) {
+    if (pub?.username && ($('loginUser')?.value === 'admin' || !$('loginUser')?.value)) {
+      $('loginUser').value = pub.username;
+    }
+    if (pub?.version) {
+      state.version = pub.version;
+      if ($('verText')) $('verText').textContent = `v${pub.version}`;
+      if ($('aboutVer')) $('aboutVer').textContent = `v${pub.version}（API v1）`;
+    }
+  }
+
+  function enterBackend() {
+    if (getToken()) startReadySession(true);
+    else goLogin();
   }
 
   function hideGate() {
@@ -266,6 +291,54 @@ export function initApp() {
     }
   }
 
+  async function onConnectionSubmit(e) {
+    e.preventDefault();
+    if (connecting) return;
+    connecting = true;
+    const btn = $('btnBackendConnect');
+    if (btn) { btn.disabled = true; btn.textContent = '检查中…'; }
+    if ($('connectionMsg')) $('connectionMsg').textContent = '';
+    try {
+      const result = await connectToBackend(
+        $('backendAddress')?.value || '',
+        $('backendTls')?.value || 'auto',
+      );
+      applyAuthState(result.authState);
+      enterBackend();
+    } catch (err) {
+      if ($('connectionMsg')) $('connectionMsg').textContent = describeError(err);
+    } finally {
+      connecting = false;
+      if (btn) { btn.disabled = false; btn.textContent = '连接'; }
+    }
+  }
+
+  async function probeCurrentBackend() {
+    try {
+      getApiBase();
+      const pub = await api.getAuthState({ timeoutMs: CONNECTION_PROBE_TIMEOUT_MS });
+      validateAuthState(pub);
+      applyAuthState(pub);
+      enterBackend();
+    } catch (err) {
+      showConnection(describeError(err));
+    }
+  }
+
+  async function onSameOriginClick() {
+    if (connecting) return;
+    connecting = true;
+    const btn = $('btnSameOrigin');
+    if (btn) { btn.disabled = true; btn.textContent = '检查中…'; }
+    try {
+      useSameOrigin();
+      await probeCurrentBackend();
+    } finally {
+      connecting = false;
+      if (btn) { btn.disabled = false; btn.textContent = '重试同源连接'; }
+    }
+  }
+
   api.setAuthHandlers({
     onUnauthorized: () => {
       if (state.authMode !== 'login') goLogin('登录已过期，请重新登录');
@@ -280,7 +353,13 @@ export function initApp() {
   });
   $('loginForm')?.addEventListener('submit', onLoginSubmit);
   $('pwdForm')?.addEventListener('submit', onPasswordSubmit);
+  $('connectionForm')?.addEventListener('submit', onConnectionSubmit);
+  $('btnSameOrigin')?.addEventListener('click', onSameOriginClick);
   $('btnPwdBack')?.addEventListener('click', () => goLogin());
+
+  const savedConnection = restoreConnectionForm();
+  if ($('backendAddress')) $('backendAddress').value = savedConnection.address;
+  if ($('backendTls')) $('backendTls').value = savedConnection.tlsMode;
 
   window.addEventListener('beforeunload', () => stopSession({ clearBusiness: false }));
   window.addEventListener('pagehide', () => session.events?.stop());
@@ -301,28 +380,7 @@ export function initApp() {
     }
   });
 
-  (async () => {
-    let authServiceHint = '';
-    try {
-      const pub = await api.getAuthState();
-      if (pub?.username && ($('loginUser')?.value === 'admin' || !$('loginUser')?.value)) {
-        $('loginUser').value = pub.username;
-      }
-      if (pub?.version) {
-        state.version = pub.version;
-        if ($('verText')) $('verText').textContent = `v${pub.version}`;
-        if ($('aboutVer')) $('aboutVer').textContent = `v${pub.version}（API v1）`;
-      }
-    } catch {
-      if (!getToken()) authServiceHint = '暂时无法连接认证服务，请确认后端已启动后重试。';
-    }
-
-    if (getToken()) {
-      startReadySession(true);
-    } else {
-      goLogin(authServiceHint);
-    }
-  })();
+  void probeCurrentBackend();
 }
 
 if (typeof window !== 'undefined' && typeof document !== 'undefined') {

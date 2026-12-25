@@ -2,7 +2,11 @@
 
 export const DEFAULT_API_BASE = '/api/v1';
 export const TOKEN_STORAGE_KEY = 'cnp.token';
+export const API_BASE_STORAGE_KEY = 'cnp.apiBase';
+export const BACKEND_ADDRESS_STORAGE_KEY = 'cnp.backendAddress';
+export const BACKEND_TLS_STORAGE_KEY = 'cnp.backendTls';
 export const THEME_STORAGE_KEY = 'cnp.theme';
+export const CONNECTION_PROBE_TIMEOUT_MS = 1000;
 
 // ConfigView 中全部普通可写字段（17 个；不含只读字段、凭证、speed_urls、nodes）。
 export const CONFIG_FIELDS = Object.freeze([

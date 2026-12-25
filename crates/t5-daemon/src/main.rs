@@ -508,7 +508,9 @@ async fn main() -> ExitCode {
     let mut web_handle: Option<t5_api::ServerHandle> = if plan.start_web {
         match t5_api::start(ctrl.clone()).await {
             Ok(handle) => {
-                logs.info(format!("Web 管理面已监听 http://{}", handle.local_addr()));
+                let message = format!("t5d Web 地址: {}", handle.local_addr());
+                println!("{message}");
+                logs.info(message);
                 Some(handle)
             }
             Err(e) => {

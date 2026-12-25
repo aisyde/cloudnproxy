@@ -35,6 +35,15 @@ window.__CLOUDNPROXY_CONFIG__ = {
 3. 登录前或初始化时可调用公开的 `GET {api_base_url}/auth/state`，检查 `api_version === "v1"`，不匹配时提示前端包与后端版本不兼容（前端与后端应按同版本发布）。
 4. **HTTPS 页面禁止调用明文 HTTP API**：浏览器混合内容（Mixed Content）策略会直接拦截 `https://` 页面对 `http://` 的请求。
 
+前端启动时默认使用同源 `api_base_url: "/api/v1"`，对 `GET /auth/state` 做 **1 秒超时**的可用性检查；检查不带 JWT。超时、网络错误或地址配置无效时，登录页之前会显示“连接 t5d 后端”界面：
+
+- 地址支持 `ip:port`、`domain:port`、`domain` 和 `[IPv6]:port`，不填写协议或路径；不带端口时使用对应协议的标准端口（HTTPS 443、HTTP 80）。
+- TLS 开关有 `auto`（默认）、`on`、`off`。`auto` 在 HTTPS 页面只使用 HTTPS，在 HTTP 页面先尝试 HTTPS、网络/TLS/超时失败后回退 HTTP；`on` 只使用 HTTPS，`off` 只使用 HTTP 且不能用于 HTTPS 页面。
+- 自适应连接的所有候选地址**共享 1 秒总超时预算**，不会把每个地址分别等待 1 秒。
+- 只有 `api_version === "v1"` 的有效响应才视为连接成功。成功后登录、业务 JSON 请求和 SSE 都复用选中的基地址；跨源连接仍要求后端 `web.cors_origins` 精确允许前端 Origin。
+- 成功地址保存在浏览器 `localStorage` 的 `cnp.apiBase`，地址表单与 TLS 模式分别使用 `cnp.backendAddress`、`cnp.backendTls`；`runtime-config.js` 不需要修改，也不会写入密码或 JWT。“重试同源连接”会清除这些覆盖并恢复 `/api/v1`。
+- `t5d` 启动时在标准输出和日志中显示 `t5d Web 地址: ip:port`，IPv6 使用 `[地址]:端口` 形式。`t5d` 本身仍不终结 TLS；手动界面的 HTTPS 地址应由 TLS 反向代理提供。
+
 ### 1.2 编码、命名、时间与空值
 
 | 项目 | 约定 |

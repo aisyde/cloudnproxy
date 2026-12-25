@@ -336,7 +336,7 @@ td.num { font-variant-numeric: tabular-nums; }
 }
 .toast.show { opacity: .95; transform: translate(-50%, 0); }
 
-/* ---------- 登录 / 首次改密 ---------- */
+/* ---------- 后端连接 / 登录 / 首次改密 ---------- */
 .gate {
   position: fixed; inset: 0; z-index: 100; display: flex;
   align-items: center; justify-content: center;
@@ -363,6 +363,7 @@ body.gated .toast { bottom: 24px; }
 .gate-card .fld { margin-top: 12px; }
 .gate-btn { margin-top: 18px; justify-content: center; padding: 9px 14px; }
 #btnPwdBack { margin-top: 10px; }
+#btnSameOrigin { margin-top: 10px; }
 .gate-msg { min-height: 17px; margin-top: 10px; font-size: 12px; color: var(--err); }
 .gate-note { margin-top: 14px; font-size: 11.5px; color: var(--muted); line-height: 1.6; }
 

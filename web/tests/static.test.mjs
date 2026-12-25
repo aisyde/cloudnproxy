@@ -54,11 +54,18 @@ test('web/js 无 Tauri、旧 RPC/事件、原生 EventSource、token 查询参�
 
 test('全部所需模块文件存在且节点全部测速包装为显式 auto_pick=false', () => {
   const required = [
-    'js/api.js', 'js/events.js', 'js/sync.js', 'js/state.js', 'js/util.js', 'js/main.js', 'js/core.js',
+    'js/api.js', 'js/connection.js', 'js/events.js', 'js/sync.js', 'js/state.js', 'js/util.js', 'js/main.js', 'js/core.js',
     'js/views/overview.js', 'js/views/nodes.js', 'js/views/connection.js', 'js/views/logs.js', 'js/views/settings.js',
     'css/style.css', 'runtime-config.js', 'index.html',
   ];
   for (const rel of required) assert.ok(existsSync(path.join(webDir, rel)), `缺少 ${rel}`);
+
+  const html = readFileSync(path.join(webDir, 'index.html'), 'utf8');
+  assert.match(html, /id="connectionForm"[^>]*hidden/);
+  assert.match(html, /id="backendAddress"/);
+  assert.match(html, /<option value="auto">自适应 TLS（默认）<\/option>/);
+  assert.match(html, /<option value="on">/);
+  assert.match(html, /<option value="off">/);
 
   const nodesSrc = readFileSync(path.join(webDir, 'js/views/nodes.js'), 'utf8');
   assert.match(nodesSrc, /addEventListener\('click',\s*\(\)\s*=>\s*startBatch\(false\)/);

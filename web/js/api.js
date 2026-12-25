@@ -1,5 +1,8 @@
 // 唯一 HTTP 出口：所有认证、业务 API 与 SSE 请求都复用这里的基地址、Bearer 与错误处理。
-import { DEFAULT_API_BASE, TOKEN_STORAGE_KEY, normalizeApiBase, sanitizeConfigPatch } from './core.js';
+import {
+  DEFAULT_API_BASE, TOKEN_STORAGE_KEY, API_BASE_STORAGE_KEY,
+  normalizeApiBase, sanitizeConfigPatch,
+} from './core.js';
 
 const publicPaths = new Set(['/auth/state', '/auth/login']);
 
@@ -30,11 +33,29 @@ export function getApiBase() {
   const cfg = globalThis.window?.__CLOUDNPROXY_CONFIG__
     || globalThis.__CLOUDNPROXY_CONFIG__
     || {};
-  return normalizeApiBase(cfg.api_base_url || DEFAULT_API_BASE);
+  return normalizeApiBase(storage()?.getItem(API_BASE_STORAGE_KEY) || cfg.api_base_url || DEFAULT_API_BASE);
 }
 
-export function buildApiUrl(path = '', query) {
-  const base = getApiBase();
+export function setApiBase(value, { persist = true } = {}) {
+  const next = normalizeApiBase(value);
+  let previous = '';
+  try { previous = getApiBase(); } catch { /* 无效旧配置也允许被新地址替换 */ }
+  const cfg = globalThis.window?.__CLOUDNPROXY_CONFIG__
+    || globalThis.__CLOUDNPROXY_CONFIG__
+    || {};
+  cfg.api_base_url = next;
+  if (globalThis.window) globalThis.window.__CLOUDNPROXY_CONFIG__ = cfg;
+  else globalThis.__CLOUDNPROXY_CONFIG__ = cfg;
+  if (persist) {
+    if (next === DEFAULT_API_BASE) storage()?.removeItem(API_BASE_STORAGE_KEY);
+    else storage()?.setItem(API_BASE_STORAGE_KEY, next);
+  }
+  if (previous && previous !== next) clearToken();
+  return next;
+}
+
+export function buildApiUrl(path = '', query, baseUrl) {
+  const base = baseUrl === undefined ? getApiBase() : normalizeApiBase(baseUrl);
   const suffix = path.startsWith('/') ? path : `/${path}`;
   let url = `${base}${suffix}`;
   if (query && typeof query === 'object') {
@@ -203,9 +224,10 @@ export async function request(path, options = {}) {
     timeoutMs = 15000,
     auth = true,
     rawResponse = false,
+    baseUrl,
   } = options;
 
-  const url = buildApiUrl(path, query);
+  const url = buildApiUrl(path, query, baseUrl);
   const hdrs = { Accept: 'application/json', ...headers };
   const token = auth ? getToken() : '';
   if (token) hdrs.Authorization = `Bearer ${token}`;
@@ -313,8 +335,9 @@ export const api = {
   setToken,
   clearToken,
   getApiBase,
+  setApiBase,
   buildApiUrl,
-  getAuthState: () => request('/auth/state', { auth: false }),
+  getAuthState: (options = {}) => request('/auth/state', { auth: false, ...options }),
 
   login: async (username, password) => {
     const res = await request('/auth/login', {
