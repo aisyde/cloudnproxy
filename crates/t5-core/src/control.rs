@@ -1483,7 +1483,7 @@ impl Controller {
             Err(join_err) => {
                 let msg = self.sanitize_text(&format!("单节点测速任务内部异常终止：{join_err}"));
                 self.logs.error(msg.clone());
-                self.finalize_bench(&run_id, BenchmarkStatus::Failed, Some(msg));
+                self.finalize_bench(&run_id, BenchmarkStatus::Failed, Some(msg.clone()));
                 let _ = tx.send(Err(CoreError::internal(msg)));
             }
         }

@@ -250,6 +250,7 @@ pub async fn start(cfg: Config, logs: LogSink, stats: Stats) -> io::Result<Engin
         ctx.upstream(),
         if ctx.pool.is_some() { " · 隧道池已启用" } else { "" }
     );
+    logs.info(banner);
 
     let task = {
         let stop = Arc::clone(&stop);
@@ -258,7 +259,6 @@ pub async fn start(cfg: Config, logs: LogSink, stats: Stats) -> io::Result<Engin
         let stats = stats.clone();
         let ctx = Arc::clone(&ctx);
         tokio::spawn(async move {
-            logs.info(banner);
             loop {
                 tokio::select! {
                     _ = stop.notified() => break,

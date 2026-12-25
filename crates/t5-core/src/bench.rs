@@ -210,7 +210,8 @@ pub(crate) fn validate_speed_url_format(raw: &str) -> Result<(), String> {
     if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("测速链接不能包含空白或控制字符".to_string());
     }
-    host_port(url).map_err(|e| e.to_string())
+    host_port(url).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// 从 URL 提取主机与端口，用于建立隧道。端口缺省时按 scheme 推断。

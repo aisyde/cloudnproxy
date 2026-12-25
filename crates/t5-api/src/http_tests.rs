@@ -520,7 +520,7 @@ async fn port_conflict_and_auth_init_failure_do_not_consume_password_or_hold_por
     cfg.web.password_hash.clear();
     cfg.web.jwt_secret.clear();
     cfg.web.must_change_password = false;
-    cfg.save(dir.config_path()).unwrap();
+    cfg.save(&dir.config_path()).unwrap();
 
     let ctrl = Controller::new(
         cfg,

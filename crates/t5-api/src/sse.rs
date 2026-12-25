@@ -2,7 +2,7 @@
 
 use crate::dto::{BenchResultDto, EngineStatusDto, NodeDto};
 use crate::mapping::{all_config_change_fields, bench_result_dto, engine_status_dto, log_line_dto, node_dto};
-use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use axum::response::sse::{Event as SseEvent, KeepAlive, KeepAliveStream, Sse};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::convert::Infallible;
@@ -15,7 +15,7 @@ use t5_core::events::Event;
 pub const KEEPALIVE_SECS: u64 = 15;
 pub const SSE_CHANNEL_CAPACITY: usize = 64;
 
-pub type SseStream = Sse<ReceiverStream<Result<SseEvent, Infallible>>>;
+pub type SseStream = Sse<KeepAliveStream<ReceiverStream<Result<SseEvent, Infallible>>>>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SseMessage {
@@ -75,7 +75,7 @@ pub fn spawn_forwarder<T, F, Fut>(
     map: F,
 ) -> tokio::task::JoinHandle<()>
 where
-    T: Send + 'static,
+    T: Clone + Send + 'static,
     F: Fn(T) -> Fut + Send + 'static,
     Fut: Future<Output = Vec<SseMessage>> + Send + 'static,
 {
@@ -267,8 +267,8 @@ pub fn legacy_event_messages(
 mod tests {
     use super::*;
 
-    #[test]
-    fn frame_format_matches_contract() {
+    #[tokio::test]
+    async fn frame_format_matches_contract() {
         let msg = SseMessage::new("status-changed", json!({"running": false}));
         assert_eq!(msg.to_data_string(), r#"{"type":"status-changed","payload":{"running":false}}"#);
         let keep = into_sse_response(mpsc::channel(1).1);
