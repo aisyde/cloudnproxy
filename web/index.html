@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="system">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' http: https:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'">
+<title>CloudNProxy</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="./css/style.css">
+</head>
+<body>
+
+<div class="gate" id="authGate" hidden>
+  <form class="gate-card" id="loginForm" autocomplete="on">
+    <div class="gate-logo">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+        <path d="M12 2 4 6v6c0 5 3.4 9.4 8 10 4.6-.6 8-5 8-10V6z"/><path d="M9 12l2 2 4-4"/>
+      </svg>
+    </div>
+    <h2>CloudNProxy 控制台</h2>
+    <p class="gate-sub">请使用管理员账户登录</p>
+    <label class="fld" for="loginUser">用户名</label>
+    <input id="loginUser" value="admin" autocomplete="username" required>
+    <label class="fld" for="loginPass">密码</label>
+    <input id="loginPass" type="password" autocomplete="current-password" required>
+    <div class="gate-msg" id="loginMsg" role="alert"></div>
+    <button class="btn primary gate-btn" id="btnLoginSubmit" type="submit">登录</button>
+    <p class="gate-note">初始密码在服务端首次启动时生成，打印于服务端日志中。</p>
+  </form>
+
+  <form class="gate-card" id="pwdForm" hidden autocomplete="off">
+    <h2>设置新密码</h2>
+    <p class="gate-sub" id="pwdSub">首次登录必须修改初始密码</p>
+    <label class="fld" for="pwdNew">新密码</label>
+    <input id="pwdNew" type="password" autocomplete="new-password" minlength="8" maxlength="128" placeholder="8–128 位，不能是纯数字" required>
+    <label class="fld" for="pwdConfirm">确认新密码</label>
+    <input id="pwdConfirm" type="password" autocomplete="new-password" minlength="8" maxlength="128" required>
+    <div class="gate-msg" id="pwdMsg" role="alert"></div>
+    <button class="btn primary gate-btn" id="btnPwdSubmit" type="submit">保存并继续</button>
+    <button class="btn gate-btn" id="btnPwdBack" type="button">退出并返回登录</button>
+  </form>
+</div>
+
+<div class="app">
+
+  <div class="body">
+
+    <nav class="rail" aria-label="主导航">
+      <button type="button" class="nav active" data-page="overview"><span class="ico">⌂</span>概览</button>
+      <button type="button" class="nav" data-page="nodes"><span class="ico">🌐</span>节点库<span class="badge" id="navNodeCount">0</span></button>
+      <button type="button" class="nav" data-page="conn"><span class="ico">🔌</span>连接</button>
+      <button type="button" class="nav" data-page="logs"><span class="ico">📋</span>日志</button>
+      <button type="button" class="nav" data-page="settings"><span class="ico">⚙</span>设置</button>
+      <div class="rail-foot">
+        <span id="verText">v…</span><br>
+        <span id="sseStateText" class="dim">实时连接：未连接</span><br>
+        <span id="revText" class="dim">配置版本 —</span>
+      </div>
+    </nav>
+
+    <main class="content">
+
+      <!-- 概览 -->
+      <section class="page show" id="page-overview">
+        <div class="hero">
+          <div class="dot off" id="heroDot"></div>
+          <div class="info">
+            <div class="st" id="heroState">已停止</div>
+            <div class="meta" id="heroMeta">本地 SOCKS5 未运行</div>
+            <div class="meta" id="heroNodes">配置节点 — · 实际节点 —</div>
+            <div class="meta" id="heroEgress"></div>
+            <div class="meta iface-row">
+              <span class="dim">出站网卡</span>
+              <select id="egressSel" aria-label="出站网卡"></select>
+              <button class="btn sm" id="btnRefreshIf" type="button">刷新</button>
+            </div>
+          </div>
+          <div class="swbox">
+            <span class="swtip">关闭浏览器后<br>引擎继续常驻</span>
+            <button type="button" class="sw wide" id="powerSw" role="switch" aria-checked="false" aria-label="代理引擎开关"></button>
+          </div>
+        </div>
+
+        <div class="banner err" id="engineErrorBanner" hidden>
+          <span id="engineErrorText"></span>
+        </div>
+
+        <div class="stats stats-five">
+          <div class="stat"><div class="k">上行</div><div class="v"><span id="stUpVal">0</span><small id="stUpUnit">KB/s</small></div></div>
+          <div class="stat"><div class="k">下行</div><div class="v"><span id="stDownVal">0</span><small id="stDownUnit">KB/s</small></div></div>
+          <div class="stat"><div class="k">活动连接</div><div class="v" id="stConns">0</div></div>
+          <div class="stat"><div class="k">累计会话</div><div class="v" id="stSessions">0</div></div>
+          <div class="stat"><div class="k">进程累计转发</div><div class="v"><span id="stTotalVal">0</span><small id="stTotalUnit">MB</small></div></div>
+        </div>
+
+        <div class="chart">
+          <div class="legend">
+            <span><i class="lg-down"></i>下行</span>
+            <span><i class="lg-up"></i>上行</span>
+            <span class="right" id="chartHint">最近 60 秒</span>
+          </div>
+          <canvas id="chart" height="150"></canvas>
+        </div>
+
+        <div class="card">
+          <h3>当前链路</h3>
+          <div class="chain">
+            <div class="nodebox"><b>本地应用</b><span>SOCKS5 客户端</span></div>
+            <span class="arrow">→</span>
+            <div class="nodebox"><b id="chainLocal">127.0.0.1:10801</b><span>SOCKS5 Inbound</span></div>
+            <span class="arrow" id="chainArrow" hidden>→</span>
+            <div class="nodebox" id="chainProxyBox" hidden><b id="chainProxy">—</b><span>一级代理 Chain</span></div>
+            <span class="arrow">→</span>
+            <div class="nodebox" id="chainBox"><b id="chainNode">—</b><span id="chainNodeLabel">T5 节点</span></div>
+            <span class="arrow">→</span>
+            <div class="nodebox"><b>目标站点</b><span>任意 TCP</span></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 节点库 -->
+      <section class="page" id="page-nodes">
+        <div class="card">
+          <div class="toolbar">
+            <input id="domainInput" class="grow" placeholder="cloudnproxy.baidu.com" aria-label="解析域名">
+            <button class="btn primary" id="btnResolve" type="button">⟳ 解析域名</button>
+          </div>
+          <div class="toolbar">
+            <select id="speedUrlSel" class="w-360" aria-label="当前测速链接"></select>
+            <input id="speedUrlInput" class="grow" placeholder="自定义测速链接（http/https，最长 2048 字符），例如 https://speed.cloudflare.com/__down?bytes=10000000">
+            <button class="btn" id="btnAddSpeedUrl" type="button">＋ 添加</button>
+            <button class="btn" id="btnDelSpeedUrl" type="button">删除</button>
+          </div>
+          <div class="toolbar">
+            <select id="filterIsp" aria-label="运营商过滤">
+              <option value="">全部运营商</option>
+              <option value="电信">电信</option>
+              <option value="联通">联通</option>
+              <option value="移动">移动</option>
+            </select>
+            <input id="nodeSearch" placeholder="搜索 IP / 归属地 / 出口" aria-label="节点搜索">
+            <label class="check-inline"><input type="checkbox" id="onlyMissingChk">仅测未测速节点</label>
+            <div class="btn-group end-group">
+              <button class="btn primary" id="btnBenchAll" type="button">⚡ 全部测速</button>
+              <button class="btn" id="btnBenchAuto" type="button" title="批量测速完成后自动选择最优节点并持久化">⚡ 测速并自动选优</button>
+            </div>
+          </div>
+
+          <div class="bench-panel" id="benchPanel" hidden>
+            <div class="bench-head">
+              <b id="benchSummary">测速中</b>
+              <span class="dim right" id="benchDetail"></span>
+            </div>
+            <progress id="benchProgress" max="100" value="0" hidden></progress>
+            <div class="desc dim" id="benchNotice"></div>
+          </div>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>节点 IP</th><th>归属地</th><th>入口 ISP</th><th>出口 IP</th>
+                  <th>出口归属地</th><th>出口 ISP / ASN</th>
+                  <th class="sortable" data-sort="latency">延迟 <span class="ind">↕</span></th>
+                  <th class="sortable" data-sort="speed">速度 <span class="ind">↕</span></th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="nodeBody"></tbody>
+            </table>
+          </div>
+          <div class="dim foot" id="nodeFoot">尚未解析节点</div>
+        </div>
+      </section>
+
+      <!-- 连接 -->
+      <section class="page" id="page-conn">
+        <div class="banner warn" id="configConflictBox" hidden>
+          <div class="conflict-head"><b id="conflictTitle">配置版本冲突</b></div>
+          <div class="conflict-body" id="conflictDetail"></div>
+          <div class="btn-group conflict-actions">
+            <button class="btn sm primary" id="btnConflictReapply" type="button">以服务端最新版本为基准重新应用</button>
+            <button class="btn sm" id="btnConflictDiscard" type="button">放弃本地修改并加载服务端版本</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>基本</h3>
+          <div class="grid2">
+            <div><label class="fld" for="cfgListenHost">监听地址</label><input id="cfgListenHost" data-bind="listen_host" autocomplete="off"></div>
+            <div><label class="fld" for="cfgListenPort">监听端口</label><input id="cfgListenPort" type="number" min="1" max="65535" data-bind="listen_port"></div>
+          </div>
+          <div class="row">
+            <div><div class="lbl">允许局域网设备接入</div><div class="desc">开启后监听 0.0.0.0；SOCKS5 无入站认证，请仅在可信局域网开启</div></div>
+            <button type="button" class="sw" data-bind="allow_lan" role="switch" aria-checked="false" aria-label="允许局域网设备接入"></button>
+          </div>
+          <div class="grid2 top-gap">
+            <div><label class="fld" for="cfgResolveDomain">默认解析域名</label><input id="cfgResolveDomain" data-bind="resolve_domain" autocomplete="off"><div class="desc">保存后下一次解析使用，不重启引擎</div></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>上游 T5 节点</h3>
+          <div class="grid2">
+            <div>
+              <label class="fld" for="currentNode">配置节点（只读，请在节点库切换）</label>
+              <input id="currentNode" readonly value="">
+              <div class="desc" id="effectiveNodeHint">实际使用节点 —</div>
+            </div>
+            <div><label class="fld" for="cfgFakeHost">鉴权域名 FakeHost</label><input id="cfgFakeHost" data-bind="fake_host" autocomplete="off"></div>
+            <div>
+              <label class="fld" for="t5AuthInput">凭证 T5Auth（只写，不回显）</label>
+              <input id="t5AuthInput" type="password" autocomplete="new-password" placeholder="留空保持不变">
+              <div class="desc" id="t5AuthStatus">凭证状态未知</div>
+              <div class="btn-group top-gap-sm">
+                <button class="btn sm" id="btnClearT5Auth" type="button">显式清除凭证</button>
+                <button class="btn sm" id="btnUndoT5Auth" type="button">保持不变</button>
+              </div>
+            </div>
+            <div><label class="fld" for="cfgMaxConns">最大并发连接（0 = 不限）</label><input id="cfgMaxConns" type="number" min="0" data-bind="max_conns"></div>
+          </div>
+          <div class="row">
+            <div><div class="lbl">启用一级代理 Chain</div>
+              <div class="desc">默认不启用，即本机直连 T5 节点</div></div>
+            <button type="button" class="sw" data-bind="chain_enabled" role="switch" aria-checked="false" aria-label="启用一级代理 Chain"></button>
+          </div>
+          <div class="grid2">
+            <div><label class="fld" for="chainAddr">Chain 地址</label><input id="chainAddr" data-bind="chain_addr" placeholder="host:port" autocomplete="off"></div>
+            <div><label class="fld" for="cfgTimeout">连接超时（毫秒）</label><input id="cfgTimeout" type="number" min="1" data-bind="connect_timeout_ms"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>转发行为</h3>
+          <div class="row"><div><div class="lbl">TCP_NODELAY</div><div class="desc">关闭 Nagle，降低交互延迟</div></div><button type="button" class="sw" data-bind="tcp_nodelay" role="switch" aria-checked="false" aria-label="TCP_NODELAY"></button></div>
+          <div class="row"><div><div class="lbl">按目标闲置隧道复用</div><div class="desc">为同一目标预留一条备用隧道，下次连接直接复用，省掉一次握手往返（只缓存未传数据的干净隧道）</div></div><button type="button" class="sw" data-bind="tunnel_pool" role="switch" aria-checked="false" aria-label="按目标闲置隧道复用"></button></div>
+          <div class="row"><div><div class="lbl">断线自动重连</div><div class="desc">上游建立失败时按 300ms / 600ms 退避重试，最多 3 次</div></div><button type="button" class="sw" data-bind="auto_reconnect" role="switch" aria-checked="false" aria-label="断线自动重连"></button></div>
+          <div class="row"><div><div class="lbl">自动故障切换</div><div class="desc">上游连续失败时切换运行中的实际节点（仅改 effective_node，不改配置节点）</div></div><button type="button" class="sw" data-bind="auto_switch" role="switch" aria-checked="false" aria-label="自动故障切换"></button></div>
+        </div>
+
+        <div class="card">
+          <h3>日志输出</h3>
+          <div class="grid2">
+            <div>
+              <label class="fld" for="cfgLogLevel">最低日志级别</label>
+              <select id="cfgLogLevel" data-bind="log_level">
+                <option value="trace">trace</option>
+                <option value="debug">debug</option>
+                <option value="info">info</option>
+                <option value="warn">warn</option>
+                <option value="error">error</option>
+              </select>
+              <div class="desc">立即生效，不重启引擎</div>
+            </div>
+            <div>
+              <label class="fld" for="cfgLogFile">日志文件路径（服务器本地路径）</label>
+              <input id="cfgLogFile" data-bind="log_file" placeholder="留空关闭文件输出" autocomplete="off">
+              <div class="desc">立即切换；留空表示仅输出到控制台与 Web</div>
+            </div>
+          </div>
+          <div class="grid2 top-gap">
+            <div>
+              <label class="fld" for="cfgEgressInterface">出站网卡</label>
+              <input id="cfgEgressInterface" data-bind="egress_interface" placeholder="留空为自动物理网卡，system 为系统路由" autocomplete="off">
+              <div class="desc">重启引擎生效；也可在概览页快捷选择</div>
+            </div>
+            <div>
+              <div class="lbl">进程启动时自动运行代理</div>
+              <div class="desc">进程启动时自动运行代理，下次启动生效（不修改操作系统自启）</div>
+            </div>
+            <div class="row-end"><button type="button" class="sw" data-bind="auto_start" role="switch" aria-checked="false" aria-label="进程启动时自动运行代理"></button></div>
+          </div>
+        </div>
+
+        <div class="actions-bar">
+          <span class="dim" id="configDirtyHint">正在加载配置…</span>
+          <div class="btn-group">
+            <button class="btn" id="btnRevert" type="button">放弃未保存修改</button>
+            <button class="btn primary" id="btnApply" type="button">保存更改</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 日志 -->
+      <section class="page" id="page-logs">
+        <div class="card">
+          <div class="toolbar">
+            <select id="logLevel" aria-label="日志显示级别">
+              <option value="" selected>全部级别</option>
+              <option>TRACE</option><option>DEBUG</option>
+              <option>INFO</option><option>WARN</option><option>ERROR</option>
+            </select>
+            <span class="dim">日志级别</span>
+            <input id="logFilter" placeholder="🔍 过滤关键字" aria-label="过滤日志关键字">
+            <button type="button" class="sw on" id="logFollow" role="switch" aria-checked="true" aria-label="实时跟随滚动"></button><span class="dim">实时跟随</span>
+            <button class="btn right" id="btnClearLogs" type="button" title="清空服务端内存日志，不删除已有日志文件">清空日志</button>
+          </div>
+          <div class="logbox" id="logBox"></div>
+        </div>
+      </section>
+
+      <!-- 设置 -->
+      <section class="page" id="page-settings">
+        <div class="card">
+          <h3>进程启动行为</h3>
+          <div class="row">
+            <div><div class="lbl">进程启动时自动运行代理</div>
+              <div class="desc">进程启动时自动运行代理，下次进程启动生效（不是操作系统开机自启）</div></div>
+            <button type="button" class="sw" id="swAutoStart" role="switch" aria-checked="false" aria-label="进程启动时自动运行代理"></button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>外观</h3>
+          <div class="row"><div><div class="lbl">主题（仅保存在当前浏览器）</div></div>
+            <select id="themeSel" class="w-170" aria-label="主题">
+              <option value="system">跟随系统</option>
+              <option value="light">浅色</option>
+              <option value="dark">深色</option>
+            </select></div>
+        </div>
+
+        <div class="card">
+          <h3>数据重置</h3>
+          <div class="row">
+            <div><div class="lbl">重置业务数据</div>
+              <div class="desc">业务配置、节点与测速链接恢复默认，清空内存日志并停止引擎；保留 Web 监听、认证和当前登录状态</div></div>
+            <button class="btn sm" id="btnReset" type="button">重置…</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>关于</h3>
+          <div class="row"><div><div class="lbl">当前版本</div><div class="desc" id="aboutVer">—</div></div></div>
+          <div class="row">
+            <div class="grow-col"><div class="lbl">版本更新</div>
+              <div class="desc" id="updateDesc">检查 GitHub 上是否有新版本（仅查询，不自动安装）</div>
+              <div class="btn-group top-gap-sm" id="updateLinkRow" hidden>
+                <a class="link" id="updateLink" href="https://github.com/sdise/cloudnproxy/releases" target="_blank" rel="noopener noreferrer">查看 Release</a>
+                <span class="dim" id="updatePublished"></span>
+              </div>
+            </div>
+            <div class="btn-group">
+              <button class="btn sm" id="btnCheckUpdate" type="button">检查更新</button>
+              <a class="btn sm btn-link" href="https://github.com/sdise/cloudnproxy" target="_blank" rel="noopener noreferrer">GitHub</a>
+            </div>
+          </div>
+          <div id="updateNotesWrap" hidden><pre class="release-notes" id="updateNotes"></pre></div>
+          <div class="row" id="rowLogout"><div><div class="lbl">退出登录</div>
+            <div class="desc">清除当前浏览器保存的登录令牌并断开实时事件连接</div></div>
+            <button class="btn sm" id="btnLogout" type="button">退出</button></div>
+        </div>
+      </section>
+
+    </main>
+  </div>
+
+  <footer class="statusbar">
+    <span><span class="dot off" id="sbDot"></span><b id="sbState">已停止</b></span>
+    <span>连接 <b id="sbConns">0</b></span>
+    <span>累计 <b id="sbTotal">0 MB</b></span>
+    <span>会话 <b id="sbSessions">0</b></span>
+    <span class="right" id="sbNode">节点 —</span>
+  </footer>
+
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script type="module" src="./js/main.js"></script>
+</body>
+</html>

@@ -1,0 +1,399 @@
+name: build
+
+# 验证（check + smoke + smoke-windows）在所有分支推送、标签推送、PR 与手动触发上执行。
+# 打包（build + musl）仅在 v* 标签或手动触发时执行，release 仅在 v* 标签发布。
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: 编译检查、契约与单元测试
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: 安装 Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: 24
+
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust 缓存
+        uses: Swatinem/rust-cache@v2
+
+      - name: t5-core 单元测试
+        run: cargo test -p t5-core --lib
+
+      - name: t5-api 测试
+        run: cargo test -p t5-api
+
+      - name: t5-daemon 测试
+        run: cargo test -p t5-daemon
+
+      - name: 全量类型检查
+        run: cargo check --workspace --all-targets
+
+      - name: Web 模块语法检查
+        shell: bash
+        run: |
+          set -euo pipefail
+          while IFS= read -r -d '' file; do
+            node --check "$file"
+          done < <(find web -name '*.js' -type f -print0)
+
+      - name: Web 前端单元测试
+        run: node --test web/tests/*.test.mjs
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安装 PyYAML（仅 CI runner）
+        run: python -m pip install pyyaml
+
+      - name: OpenAPI 契约验证
+        run: python .github/scripts/verify_openapi.py
+
+  smoke:
+    name: Linux daemon 冒烟测试
+    needs: check
+    runs-on: ubuntu-22.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust 缓存
+        uses: Swatinem/rust-cache@v2
+
+      - name: 构建 t5d（release）
+        run: cargo build --release -p t5-daemon
+
+      - name: Linux 端到端冒烟
+        shell: bash
+        run: bash .github/scripts/smoke-linux.sh target/release/t5d
+
+  smoke-windows:
+    name: Windows daemon 冒烟测试
+    needs: check
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust 缓存
+        uses: Swatinem/rust-cache@v2
+
+      - name: 构建 t5d.exe（release）
+        run: cargo build --release -p t5-daemon
+
+      - name: Windows 端到端冒烟
+        shell: pwsh
+        run: "& .github/scripts/smoke-windows.ps1 -BinaryPath target/release/t5d.exe"
+
+  # 打包产物说明：
+  #   - daemon-windows-x64 / daemon-linux-x64：独立裸二进制（t5d.exe / t5d），直接供 release；
+  #   - web-dist：统一 web 静态包 web-dist.zip，zip 内顶层为统一 `web/` 目录（含 index.html、
+  #     runtime-config.js、css/、js/ 等），解压后可整体静态托管，或将 t5d [web] static_dir 指向该 web/；
+  #   - t5d-<platform>-bundle：平台包（zip 内含对应平台二进制与 `web/` 目录），方便一体部署。
+  build:
+    name: 构建 ${{ matrix.name }}
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    needs: [check, smoke, smoke-windows]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: windows-x64
+            binary: target/release/t5d.exe
+            asset: t5d.exe
+            artifact: daemon-windows-x64
+          - os: ubuntu-22.04
+            name: linux-x64
+            binary: target/release/t5d
+            asset: t5d
+            artifact: daemon-linux-x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust 缓存
+        uses: Swatinem/rust-cache@v2
+
+      - name: 构建 t5-daemon（release）
+        run: cargo build --release -p t5-daemon
+
+      - name: 准备平台二进制包
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item '${{ matrix.binary }}' 'dist/${{ matrix.asset }}' -Force
+          $bundleDir = Join-Path $env:RUNNER_TEMP ('bundle-' + '${{ matrix.name }}')
+          if (Test-Path -LiteralPath $bundleDir) { Remove-Item -LiteralPath $bundleDir -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
+          Copy-Item 'dist/${{ matrix.asset }}' -Destination $bundleDir
+          Copy-Item -Recurse -Path 'web' -Destination (Join-Path $bundleDir 'web')
+          Compress-Archive -Path (Join-Path $bundleDir '*') -DestinationPath 'dist/t5d-${{ matrix.name }}.zip' -Force
+          Remove-Item -LiteralPath $bundleDir -Recurse -Force
+
+      - name: 上传独立 daemon 二进制 artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: 生成统一 Web 静态包 web-dist.zip
+        if: runner.os == 'Linux'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Compress-Archive -Path web -DestinationPath dist/web-dist.zip -Force
+
+      - name: 上传统一 Web 静态包 artifact
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v5
+        with:
+          name: web-dist
+          path: dist/web-dist.zip
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: 上传平台一体包 artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: t5d-${{ matrix.name }}-bundle
+          path: dist/t5d-${{ matrix.name }}.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  musl:
+    name: 静态链接版本（musl）
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    needs: check
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: 安装 Rust 与 musl target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Rust 缓存
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: musl
+
+      # ring 等加密库含汇编/C 代码，静态编译需要 musl-gcc 与相关工具
+      - name: 安装 musl 工具链
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools cmake nasm perl
+
+      - name: 构建 musl t5d
+        run: cargo build --release --target x86_64-unknown-linux-musl -p t5-daemon
+
+      # static-pie 在 ldd 下可能显示 "statically linked" 或 "not a dynamic executable"，
+      # 统一结合 ldd 输出与 readelf 是否存在 NEEDED 条目判断零动态依赖。
+      - name: 验证静态链接与零动态依赖
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN=target/x86_64-unknown-linux-musl/release/t5d
+          file "$BIN"
+          ldd_out="$(ldd "$BIN" 2>&1 || true)"
+          echo "ldd: $ldd_out"
+          if echo "$ldd_out" | grep -q '=>'; then
+            echo "::error::ldd 显示存在动态库依赖"
+            exit 1
+          fi
+          if readelf -d "$BIN" 2>/dev/null | grep -q '(NEEDED)'; then
+            echo "::error::仍存在动态依赖（NEEDED 条目），静态链接未生效"
+            exit 1
+          fi
+          echo "已确认零动态依赖"
+
+      - name: 在 Alpine 容器中验证运行与接口
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/musl
+          cat > /tmp/musl/config.toml <<'EOF'
+          listen_host = "127.0.0.1"
+          listen_port = 11090
+          allow_lan = false
+          egress_interface = "system"
+          auto_start = true
+          resolve_domain = ""
+          fake_host = "cloudnproxy.baidu.com"
+          connect_timeout_ms = 1500
+          auto_reconnect = false
+          log_level = "info"
+          log_file = ""
+
+          [web]
+          enabled = true
+          listen = "127.0.0.1:10110"
+          username = "admin"
+          password_hash = ""
+          jwt_secret = ""
+          serve_static = true
+
+          [[nodes]]
+          ip = "127.0.0.1"
+          port = 11091
+          EOF
+
+          trap 'docker rm -f t5d-musl >/dev/null 2>&1 || true' EXIT
+          chmod +x target/x86_64-unknown-linux-musl/release/t5d
+          # 配置目录必须可写：认证初始化会原子写回 password_hash、jwt_secret 和 config_revision。
+          chmod 700 /tmp/musl
+          docker run -d --name t5d-musl --network host \
+            -v /tmp/musl:/cfg \
+            -v "$PWD/target/x86_64-unknown-linux-musl/release/t5d:/t5d:ro" \
+            alpine:latest /t5d -f /cfg/config.toml -log info
+
+          ready=0
+          for _ in $(seq 1 40); do
+            if ! docker inspect -f '{{.State.Running}}' t5d-musl | grep -q true; then
+              echo "::error::t5d-musl 容器提前退出"
+              docker logs t5d-musl 2>&1 || true
+              exit 1
+            fi
+            if curl -fsS --max-time 2 http://127.0.0.1:10110/healthz >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 0.5
+          done
+
+          docker logs t5d-musl 2>&1 || true
+          [[ "$ready" == "1" ]] || { echo "::error::静态二进制在 alpine 中未就绪"; exit 1; }
+
+          curl -fsS --max-time 5 -o /tmp/musl/auth-state.json -w 'auth/state HTTP %{http_code}\n' \
+            http://127.0.0.1:10110/api/v1/auth/state
+          curl -fsS --max-time 5 -o /dev/null -w 'static / HTTP %{http_code}\n' \
+            http://127.0.0.1:10110/
+          echo "已确认 musl 静态二进制可在 Alpine 中提供健康检查、auth/state 与静态页面"
+
+      - name: 改名以免与动态版重名
+        run: cp target/x86_64-unknown-linux-musl/release/t5d t5d-musl
+
+      - name: 上传 musl 二进制 artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: t5d-musl
+          path: t5d-musl
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: 发布 Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, musl]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: 下载 daemon Linux 二进制
+        uses: actions/download-artifact@v5
+        with:
+          name: daemon-linux-x64
+          path: artifacts/daemon-linux
+
+      - name: 下载 daemon Windows 二进制
+        uses: actions/download-artifact@v5
+        with:
+          name: daemon-windows-x64
+          path: artifacts/daemon-windows
+
+      - name: 下载 musl 二进制
+        uses: actions/download-artifact@v5
+        with:
+          name: t5d-musl
+          path: artifacts/musl
+
+      - name: 下载统一 Web 静态包
+        uses: actions/download-artifact@v5
+        with:
+          name: web-dist
+          path: artifacts/web
+
+      - name: 下载 Linux 一体包
+        uses: actions/download-artifact@v5
+        with:
+          name: t5d-linux-x64-bundle
+          path: artifacts/bundle-linux
+
+      - name: 下载 Windows 一体包
+        uses: actions/download-artifact@v5
+        with:
+          name: t5d-windows-x64-bundle
+          path: artifacts/bundle-windows
+
+      - name: 校验发布文件齐全并生成发布说明
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in \
+            artifacts/daemon-linux/t5d \
+            artifacts/daemon-windows/t5d.exe \
+            artifacts/musl/t5d-musl \
+            artifacts/web/web-dist.zip \
+            artifacts/bundle-linux/t5d-linux-x64.zip \
+            artifacts/bundle-windows/t5d-windows-x64.zip; do
+            test -s "$f" || { echo "::error::缺少发布文件: $f"; exit 1; }
+          done
+          cat > release-notes.md <<'EOF'
+          ## CloudNProxy 纯后端与 Web 控制台版本
+
+          - **桌面版移除**：本版本起不再发布桌面安装包与 GUI 二进制，改为纯后端守护进程 `t5d`（Windows 为 `t5d.exe`）加内嵌/独立 Web 控制台。
+          - **Windows 后端保留**：继续提供 `t5d.exe`（Windows x64 原生二进制）以及 `web/` 静态资源一体包。
+          - **配置迁移**：首次启动会自动迁移旧配置文件（保留旧 `[web]` 显式设置、回环监听、自动备份）；旧桌面数据目录中的配置在迁移前请自行备份。
+          - **API 破坏变更**：对外主接口切换为版本化 `/api/v1` REST 契约（见 `docs/openapi.yaml`），旧桌面私有调用方式不再作为发布契约保证。
+          - **安全修复**：初始随机密码强制改密、改密后轮换密钥并作废旧令牌、配置接口全面脱敏、Web 默认仅监听回环并启用安全响应头与严格 CORS。
+          EOF
+
+      - name: 创建 Release 并上传产物
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/daemon-linux/t5d
+            artifacts/daemon-windows/t5d.exe
+            artifacts/musl/t5d-musl
+            artifacts/web/web-dist.zip
+            artifacts/bundle-linux/t5d-linux-x64.zip
+            artifacts/bundle-windows/t5d-windows-x64.zip
+          body_path: release-notes.md
+          generate_release_notes: true
+          fail_on_unmatched_files: true

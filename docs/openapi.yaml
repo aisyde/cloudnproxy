@@ -1,0 +1,2299 @@
+openapi: 3.0.3
+
+info:
+  title: CloudNProxy Control API
+  version: 0.3.0
+  description: |-
+    CloudNProxy 前后端分离控制面 HTTP/SSE 契约（实施基线 v1.0，目标产品版本 v0.3.0）。
+
+    权威说明文档为仓库根目录《重构文档v0.1.md》（内容即 v1.0 实施基线），人类可读使用与运维指南见 `docs/API.md`。
+
+    ## 通用约定
+    - Base URL：默认同源 `/api/v1`；跨源部署时由前端 `runtime-config.js` 的 `api_base_url` 提供完整前缀（例如 `https://api.example.com/api/v1`）。
+    - `/healthz` 与 `/readyz` 位于源根路径，不在 `/api/v1` 下。
+    - 成功 JSON 响应为 `application/json`（UTF-8 编码，`Content-Type` 与 OpenAPI content key 均为 `application/json`；客户端判断类型时匹配媒体类型，不要求带 `charset` 后缀）；错误为 RFC 9457 `application/problem+json`，客户端判断逻辑必须依据 `code` 与 `status`，`title`/`detail` 仅用于展示。
+    - 对已存在的路径使用不支持的 HTTP 方法返回 405 `method_not_allowed`（`application/problem+json`）。
+    - JSON 字段统一 `snake_case`；绝对时间统一 RFC 3339 UTC 字符串（如 `2026-12-25T08:00:00Z`）。
+    - 请求 DTO 均拒绝未知字段（`additionalProperties: false`）；v1 响应允许兼容性新增字段，客户端必须忽略未知响应字段。
+    - 除 `t5_auth`（仅出现在请求中）外，请求字段为 `null` 一律返回 400；响应中的可空字段必须出现，无值时显式为 `null`（`nullable: true` 且列入 `required`），不时而省略时而为 null。
+    - 所有请求体上限为 1 MiB（1,048,576 字节），超限返回 413 `payload_too_large`。
+    - 除公开端点（`/api/v1/auth/state`、`/api/v1/auth/login`、`/healthz`、`/readyz`）、`OPTIONS` CORS 预检和静态资源外，所有端点要求 `Authorization: Bearer <token>`（HS256 JWT）。
+    - 待改密令牌（登录响应 `must_change_password=true`）只能调用 `PUT /api/v1/auth/password`，访问其他受保护端点返回 403 `password_change_required`。
+    - 测速运行期间，业务配置写入（PUT/PATCH config）、节点解析、手动选节点、测速链接修改和系统重置返回 409 `benchmark_running`。
+    - 任何响应均不泄露 `password_hash`、`jwt_secret`、`t5_auth`、`web` 段内部配置或服务端配置绝对路径；`ConfigView` 也不含 `speed_url`、`speed_urls` 或 `nodes`（分别由 `/speed-urls` 与 `/nodes` 管理）。
+    - `configured_node` 一律为字符串 `"ip:port"`（IPv4 如 `1.2.3.4:443`，IPv6 加方括号如 `[2001:db8::1]:443`）；`effective_node` 为 `string|null`。
+    - `LogLine.level` 为大写枚举 `TRACE/DEBUG/INFO/WARN/ERROR`；`GET /logs` 的 `level` 查询参数大小写不敏感，服务端先归一为大写再精确过滤（配置字段 `log_level` 本身仍为小写 `trace/debug/info/warn/error`）。
+    - 全局 `config_revision` 持久化在配置文件中，从 1 开始单调递增；`ConfigView`、`NodeList`、`ResolveResult.nodes`、`SpeedUrlList` 与 `NodeSelection` 的 `revision` 是同一个全局配置版本。
+
+    ## CORS 预检
+    `OPTIONS` 由后端 CORS 统一中间件处理，无需 Bearer；为避免与路由表逐项核对产生歧义，本文件不为每个路径重复列出 `OPTIONS` 操作。
+    - 仅当 `Origin` 与 `web.cors_origins` 中的条目精确匹配（scheme、host、port 完全一致，禁止 `*`）且请求方法/请求头在白名单内时返回 204，携带 `Access-Control-Allow-Origin`（回显精确 Origin）、`Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS`、`Access-Control-Allow-Headers: Authorization, Content-Type, Accept`、`Vary: Origin`。
+    - 被拒绝的 CORS 预检（如允许 Origin 的请求了不允许的方法/请求头）可返回 403 `application/problem+json` 且 `code=forbidden`；Origin 不在白名单时也可能直接不返回 CORS Allow 头（浏览器同样会拦截）。客户端必须按失败处理，不能假定预检永远返回 2xx。
+    - 白名单 Origin 的正常响应与错误响应（含 4xx/5xx Problem Details）携带一致的 CORS 头；不使用 Cookie 凭据模式。
+
+servers:
+  - url: /
+    description: 同源相对路径（默认 `t5d` 内嵌静态托管或同源反代）
+  - url: http://127.0.0.1:10110
+    description: 本地默认监听地址示例
+
+tags:
+  - name: Auth
+    description: 认证、登录限速与密码修改
+  - name: Status
+    description: 聚合状态快照
+  - name: Config
+    description: 脱敏业务配置读取与并发安全更新
+  - name: Proxy
+    description: 代理引擎生命周期（幂等）
+  - name: Nodes
+    description: 节点库、解析与节点选择
+  - name: Benchmarks
+    description: 单节点与批量测速任务
+  - name: Speed URLs
+    description: 测速链接管理
+  - name: Interfaces
+    description: 出站网卡枚举
+  - name: Logs
+    description: 内存日志快照与清空
+  - name: System
+    description: 更新检查与数据重置
+  - name: Events
+    description: SSE 实时事件流
+  - name: Health
+    description: 进程存活与就绪探针（公开）
+
+security:
+  - bearerAuth: []
+
+paths:
+  /api/v1/auth/state:
+    get:
+      operationId: getAuthState
+      tags: [Auth]
+      summary: 获取登录页公开状态
+      security: []
+      responses:
+        '200':
+          description: 公开认证状态与版本信息
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthState'
+              example:
+                username: admin
+                version: 0.3.0
+                api_version: v1
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+  /api/v1/auth/login:
+    post:
+      operationId: login
+      tags: [Auth]
+      summary: 用户名密码登录
+      description: |-
+        使用 argon2id 校验密码并签发 HS256 JWT。连续失败会按来源 IP 触发指数退避锁定。
+        锁定期间返回 429 `rate_limited` 且响应必须携带 `Retry-After`（剩余秒数）。
+        来源 IP 仅在 TCP 直连对端匹配 `web.trusted_proxies` 时根据 XFF 链从右向左剔除受信代理后确定。
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: 登录成功。若 `must_change_password=true`，令牌仅可用于修改密码
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+  /api/v1/auth/password:
+    put:
+      operationId: changePassword
+      tags: [Auth]
+      summary: 修改密码并轮换 JWT 密钥
+      description: |-
+        同时允许普通令牌与待改密令牌调用。密码按传入原字符串校验：长度 8–128 个字符，且不能为纯数字（服务端不做首尾空白 trim，长度与纯数字判断均基于传入原字符串）。
+        成功时原子保存新密码散列与新 JWT 密钥、更新认证器缓存、`must_change_password` 置为 `false`，并返回 `LoginResult`。
+        改密成功后所有旧令牌（包括本次请求携带的令牌）立即失效，客户端必须立即替换为响应中的新 `token`。
+        保存失败返回 500（如 `config_save_failed`），运行中的密码与密钥保持不变；业务配置 `revision` 不递增。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PasswordChangeRequest'
+      responses:
+        '200':
+          description: 改密成功并签发新令牌
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/status:
+    get:
+      operationId: getStatus
+      tags: [Status]
+      summary: 获取聚合状态快照
+      description: 返回引擎、累计统计、节点计数、出站接口和当前活动测速任务 ID 的一致快照；不返回服务端 `config_path`。
+      responses:
+        '200':
+          description: 聚合状态快照
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusPayload'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+  /api/v1/config:
+    get:
+      operationId: getConfig
+      tags: [Config]
+      summary: 获取脱敏业务配置
+      description: |-
+        返回 `ConfigView`：4.2 节全部 17 个普通可写字段加只读 `t5_auth_configured`、`revision`、`configured_node`。
+        永不包含 `t5_auth`、`password_hash`、`jwt_secret`、`web` 配置或废弃桌面字段；也不包含 `speed_url`、`speed_urls` 或 `nodes`。
+        `[web]` 段只能修改配置文件，不通过本接口读写；节点列表与测速链接分别由 `/nodes` 与 `/speed-urls` 管理。
+      responses:
+        '200':
+          description: 脱敏配置视图
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConfigView'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+    put:
+      operationId: putConfig
+      tags: [Config]
+      summary: 整体替换普通可写配置字段
+      description: |-
+        `config` 中除 `t5_auth` 可缺省（保持不变）外的全部 17 个普通可写字段均必填；缺少任何必填字段返回 400 `validation_failed`。
+        `config` 不接受 `speed_url`、`speed_urls`、`nodes`、`configured_node`、`t5_auth_configured`、`web` 或只写凭证以外的任何未知字段。
+        `base_revision` 不等于当前全局 `revision` 时返回 409 `config_conflict`。
+        除 `t5_auth` 外任何字段为 `null` 均返回 400；未知字段返回 400。所有字段级与跨字段组合校验失败（含 `chain_enabled=true` 但 `chain_addr` 非法、`log_level` 非小写枚举、`base_revision=0`）统一返回 400 `validation_failed`（不返回 `invalid_config`）。
+        写操作在全局持久化锁临界区内串行执行；保存或引擎应用失败会回滚并返回错误，回滚也失败返回 500 `rollback_failed`。
+        成功后原子递增 `revision`，返回最新 `ConfigView` 并发布带新 `revision` 的 `config-changed` 事件。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConfigPutRequest'
+      responses:
+        '200':
+          description: 最新脱敏配置视图
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConfigView'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    patch:
+      operationId: patchConfig
+      tags: [Config]
+      summary: 部分更新业务配置字段
+      description: |-
+        只更新 `config` 中出现的字段，缺省表示保持原值。`base_revision` 不等于当前全局 `revision` 时返回 409 `config_conflict`。
+        除 `t5_auth`（非空字符串替换、`null` 清除、缺省不变）外，任何字段为 `null` 或出现未知字段均返回 400。所有字段级与跨字段组合校验失败（含 `chain_enabled=true` 但 `chain_addr` 非法、`log_level` 非小写枚举、`base_revision=0`）统一返回 400 `validation_failed`（不返回 `invalid_config`）。
+        字段生效方式：监听/网卡/链路/T5 参数类字段重启引擎；`resolve_domain` 与 `auto_start` 不重启引擎；`log_level`/`log_file` 立即应用日志配置；`t5_auth` 变更重启引擎并走同一回滚流程。
+        成功后原子递增 `revision` 并发布 `config-changed`。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConfigPatchRequest'
+      responses:
+        '200':
+          description: 最新脱敏配置视图
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConfigView'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/proxy/start:
+    post:
+      operationId: startProxy
+      tags: [Proxy]
+      summary: 启动代理引擎（幂等）
+      description: 幂等启动引擎；引擎已在运行时直接返回当前 `EngineStatus`。无需请求体。
+      responses:
+        '200':
+          description: 启动后的引擎状态
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EngineStatus'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/proxy/stop:
+    post:
+      operationId: stopProxy
+      tags: [Proxy]
+      summary: 停止代理引擎（幂等）
+      description: 幂等停止引擎；引擎已停止时直接返回当前 `EngineStatus`（`running=false`，`effective_node=null`）。用户主动停止不影响 `/readyz`。无需请求体。
+      responses:
+        '200':
+          description: 停止后的引擎状态
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EngineStatus'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/nodes:
+    get:
+      operationId: listNodes
+      tags: [Nodes]
+      summary: 获取节点库快照
+      description: 返回全部节点（小集合全量，不游标分页）、配置节点、引擎实际节点与全局 `revision`。
+      responses:
+        '200':
+          description: 节点库快照
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NodeList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+  /api/v1/nodes/resolve:
+    post:
+      operationId: resolveNodes
+      tags: [Nodes]
+      summary: 解析域名并合并节点
+      description: |-
+        解析指定 `domain`（省略时使用配置的 `resolve_domain`）。测速运行中返回 409 `benchmark_running`。
+        - 所有来源失败返回 502 `resolve_failed` 或 `upstream_failed`（主文档 5.2 同属 502 外部失败码；上游超时返回 504 `upstream_timeout`）。
+        - 解析成功但可用记录为 0：返回 200，`resolved_count=0`、`resolved_items=[]`，`nodes` 为当前节点库；**不保存、不合并、不清空**已有节点和测速结果，`revision` 不变。
+        - 非空解析结果：在持久化临界区内合并并保存，递增 `revision`，`nodes` 为最新节点库，`resolved_items` 仅为本次解析所得，并发布 `nodes-changed` 事件；合并保存失败返回 500（如 `config_save_failed`），不发布成功事件。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NodeResolveRequest'
+            example:
+              domain: cloudnproxy.baidu.com
+      responses:
+        '200':
+          description: 解析与合并结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResolveResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '502':
+          $ref: '#/components/responses/BadGateway'
+        '504':
+          $ref: '#/components/responses/GatewayTimeout'
+  /api/v1/nodes/current:
+    put:
+      operationId: setCurrentNode
+      tags: [Nodes]
+      summary: 手动选择并持久化当前节点
+      description: |-
+        `port` 缺省为 443。目标必须存在于节点库，否则返回 404 `node_not_found`。
+        更新 `configured_node` 并持久化（递增 `revision`）：引擎运行时同时热切换 `effective_node`；引擎停止时 `effective_node` 保持 `null`，下次启动生效。
+        成功后发布 `config-changed`（revision 递增）与 `status-changed`。测速运行中返回 409 `benchmark_running`。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NodeTargetRequest'
+            example:
+              ip: 1.2.3.4
+              port: 443
+      responses:
+        '200':
+          description: 节点选择结果与最新引擎状态
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NodeSelection'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/nodes/benchmark:
+    post:
+      operationId: benchmarkNode
+      tags: [Benchmarks]
+      summary: 同步执行单节点测速
+      description: |-
+        登记 `BenchmarkRun`（`kind=single`、`total=1`、`only_missing=null`、`auto_pick=false`），与批量测速共享同一互斥锁；已有测速运行时返回 409 `benchmark_running`。
+        HTTP 请求会等待测速完成并返回 `BenchResult`；客户端断连不取消任务，仍可通过 `benchmark-runs/latest` 或 `{run_id}` 查询任务快照。
+        **测速失败特殊语义**：节点不可达、下载无数据等属于已执行的测速结论，返回 200 且 `BenchResult.status="failed"`，任务的 `failed` 计数加一，任务状态为 `completed`。
+        仅当请求校验失败（400）、节点不存在（404）、测速冲突（409）或结果保存失败等服务端错误（500 `config_save_failed`，任务进入 `failed` 并发送终态 `benchmark-done`）时返回非 2xx。
+        每个持久化成功的节点结果递增全局 `revision` 并发布 `node-updated` 与 `benchmark-progress`。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NodeTargetRequest'
+            example:
+              ip: 1.2.3.4
+              port: 443
+      responses:
+        '200':
+          description: 单节点测速结果（包含成功 `success` 与业务失败 `failed` 结论）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BenchResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/benchmark-runs:
+    post:
+      operationId: createBenchmarkRun
+      tags: [Benchmarks]
+      summary: 创建批量测速任务（异步 202）
+      description: |-
+        `only_missing` 与 `auto_pick` 均为必填布尔值，禁止依赖隐式真值。无可测节点返回 400 `no_nodes_to_benchmark`；已有单节点或批量测速运行中返回 409 `benchmark_running`。
+        接受后立即生成 `run_id`（UUID）、登记 `BenchmarkRun`（`status=running`）并返回 202 与 `Location` 响应头，随后异步执行。
+        节点不可达仅累加任务 `failed` 计数，任务继续后续节点。持久化失败或自动选优提交失败会立即停止后续节点，写入 `error`/`finished_at`、将任务 `status` 置为 `failed` 并发送 `benchmark-done`。
+        若 `auto_pick=true`，全部测速完成后自动选优会持久化选中节点并递增 `revision`；自动选优成功提交后才写 `completed`/`finished_at`、释放互斥并发送 `benchmark-done`。
+        本期不支持取消测速。任务只保存在内存，进程重启后查询返回 404。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BenchmarkRunCreateRequest'
+            example:
+              only_missing: false
+              auto_pick: false
+      responses:
+        '202':
+          description: 批量测速任务已受理并开始运行
+          headers:
+            Location:
+              description: 该任务的查询地址，如 `/api/v1/benchmark-runs/019b...`（必带）
+              schema:
+                type: string
+                example: /api/v1/benchmark-runs/3f2504e0-4f89-11d3-9a0c-0305e82c3301
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BenchmarkRun'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/benchmark-runs/latest:
+    get:
+      operationId: getLatestBenchmarkRun
+      tags: [Benchmarks]
+      summary: 获取当前或最近一次测速任务
+      description: |-
+        返回当前正在运行或最近一次完成的单节点/批量任务（内存中仅保留当前/最近一次）。
+        无记录返回 404 `benchmark_not_found`（前端快照对齐时应将其视为“无任务记录”，而非连接失败）。
+      responses:
+        '200':
+          description: 当前或最近一次测速任务快照
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BenchmarkRun'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+  /api/v1/benchmark-runs/{run_id}:
+    get:
+      operationId: getBenchmarkRun
+      tags: [Benchmarks]
+      summary: 按 ID 查询测速任务
+      description: 仅保留当前或最近一次任务；任务 ID 不存在、已被更新的任务取代或进程已重启时返回 404 `benchmark_not_found`。
+      parameters:
+        - $ref: '#/components/parameters/RunIdPath'
+      responses:
+        '200':
+          description: 测速任务快照
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BenchmarkRun'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+  /api/v1/speed-urls:
+    get:
+      operationId: getSpeedUrls
+      tags: [Speed URLs]
+      summary: 获取当前测速链接与候选列表
+      responses:
+        '200':
+          description: 测速链接列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SpeedUrlList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+    delete:
+      operationId: deleteSpeedUrl
+      tags: [Speed URLs]
+      summary: 删除测速链接
+      description: |-
+        查询参数 `url` 必填且必须百分号编码（例如 `url=https%3A%2F%2Fexample.com%2Ffile`）。
+        - URL 不在候选列表中返回 404 `speed_url_not_found`。
+        - `items` 保证非空：删除最后一项返回 400 `validation_failed`。
+        - 删除当前项时，`current` 回退为删除后列表的首项；删除非当前项时，`current` 保持不变。
+        - 成功删除递增全局 `revision` 并发布 `config-changed`（`changed_fields` 含 `speed_url`/`speed_urls`）。测速运行中返回 409 `benchmark_running`。
+      parameters:
+        - $ref: '#/components/parameters/SpeedUrlDeleteQuery'
+      responses:
+        '200':
+          description: 删除后的测速链接列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SpeedUrlList'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/speed-urls/current:
+    put:
+      operationId: selectCurrentSpeedUrl
+      tags: [Speed URLs]
+      summary: 选择测速链接（不存在则添加）
+      description: |-
+        请求体仅包含 `url`。仅允许 `http://` 或 `https://` 开头，长度按 Unicode 字符数（非字节数）计不超过 2048（与 DELETE 口径一致，不计首尾空白裁剪差异），否则返回 400 `invalid_speed_url`。
+        若 `url` 不在候选列表中则添加到列表并设为当前链接；成功提交递增 `revision` 并返回最新 `SpeedUrlList`，发布 `config-changed`。
+        测速运行中返回 409 `benchmark_running`。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SpeedUrlSelectRequest'
+            example:
+              url: https://example.com/100mb.bin
+      responses:
+        '200':
+          description: 更新后的测速链接列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SpeedUrlList'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/interfaces:
+    get:
+      operationId: listInterfaces
+      tags: [Interfaces]
+      summary: 重新枚举本机网卡
+      description: 每次请求重新枚举系统网卡，小集合全量返回。
+      responses:
+        '200':
+          description: 网卡列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InterfaceList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+  /api/v1/logs:
+    get:
+      operationId: getLogs
+      tags: [Logs]
+      summary: 获取内存日志快照
+      description: 返回内存日志快照，按时间从旧到新排序；`level` 为精确级别过滤（查询值大小写不敏感，归一为大写 `TRACE/DEBUG/INFO/WARN/ERROR` 后精确比较），`q` 为 `message` 子串过滤。
+      parameters:
+        - $ref: '#/components/parameters/LogLimitQuery'
+        - $ref: '#/components/parameters/LogLevelQuery'
+        - $ref: '#/components/parameters/LogQueryQuery'
+      responses:
+        '200':
+          description: 过滤后的日志行列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LogList'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+    delete:
+      operationId: clearLogs
+      tags: [Logs]
+      summary: 清空内存日志
+      description: 仅清空内存日志缓冲区，**不删除磁盘上已有的日志文件**。不修改业务配置、不递增 `revision`，响应为 204 空体。
+      responses:
+        '204':
+          description: 已清空内存日志（无响应体）
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+  /api/v1/update:
+    get:
+      operationId: checkUpdate
+      tags: [System]
+      summary: 检查 GitHub Release 更新（只查询不安装）
+      description: |-
+        向 GitHub Releases API 发起外部查询并与当前程序版本比较，**不会下载或执行更新**。不会修改本地业务配置或递增 `revision`。
+        服务端会短期缓存外部查询结果以避免触发 GitHub 限流；缓存命中时不重复请求外部服务。`published_at` 无发布时间时显式为 `null`，`notes` 为 Release 说明 Markdown 原文（前端必须转义显示）。
+        GitHub 返回错误或不可达时返回 502 `update_check_failed`/`upstream_failed`；外部请求超时时返回 504 `update_check_timeout`/`upstream_timeout`。
+      responses:
+        '200':
+          description: 更新检查结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UpdateInfo'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '502':
+          $ref: '#/components/responses/BadGateway'
+        '504':
+          $ref: '#/components/responses/GatewayTimeout'
+  /api/v1/system/reset:
+    post:
+      operationId: resetSystem
+      tags: [System]
+      summary: 重置业务配置与节点数据
+      description: |-
+        必须携带 `{ "confirmation": "RESET" }`，否则返回 400 `validation_failed`。
+        行为契约（主文档 4.5 节）：
+        - 获取全局持久化锁；测速运行中返回 409 `benchmark_running`；正在执行的节点解析会先等待其持锁操作结束，之后该代际的旧异步任务结果不得回写。
+        - 终态候选为 `Config::default()` 的全部业务字段（`nodes=[]`，`upstream`/`current_node`/`speed_url`/`speed_urls` 恢复默认）加**完整原 `[web]` 段**加新 `revision`；配置文件不删除。
+        - 只进行一次原子写入；写入成功前不停止引擎、不清空内存、不改变节点或日志；写入失败返回 500，运行状态完全不变。
+        - 写入成功后提交同一候选对象到内存，再停止引擎并清空内存日志（引擎最终保持停止；下次进程启动是否自启按默认 `auto_start=true`）。
+        - **完整保留 `[web]`**（监听、CORS、静态托管、受信代理、用户名、密码散列、JWT 密钥、`must_change_password` 全部不变），当前登录令牌与认证器继续可用。
+        - `revision` 递增（全局单调）；`data_generation`（内存代际）递增；成功后发布 `config-changed`、`nodes-changed` 和 `status-changed`。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResetRequest'
+            example:
+              confirmation: RESET
+      responses:
+        '200':
+          description: 重置后的最新配置与引擎状态
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResetResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/events:
+    get:
+      operationId: streamEvents
+      tags: [Events]
+      summary: 订阅实时事件流（SSE）
+      description: |-
+        服务端推送事件（Server-Sent Events）流，内容类型 `text/event-stream`，UTF-8 编码。
+        浏览器客户端必须使用 `fetch` + `response.body.getReader()`（`ReadableStream`）并携带 `Authorization: Bearer <token>` 与 `Accept: text/event-stream`；**禁止使用原生 `EventSource`，禁止把令牌放进 URL 查询参数**。
+
+        ## 连接与帧格式
+        - 业务帧仅使用 `data:` 字段（每帧一条 JSON 对象，以空行 `\n\n` 结束），不使用 SSE `event:` 字段；事件类型在 JSON 的 `type` 字段中：
+          `data: {"type":"status-changed","payload":{"running":true,"listen_addr":"127.0.0.1:10801","configured_node":"1.2.3.4:443","effective_node":"1.2.3.4:443","chain_addr":"","tunnel_pool_size":0,"last_error":null}}\n\n`
+        - 每 15 秒发送 SSE 注释行 `: keepalive`（不携带 `data:`，客户端应按注释行忽略）。
+        - 鉴权在建立流之前完成：令牌无效返回 401 `application/problem+json`；待改密令牌返回 403 `password_change_required`（此时不是 SSE 流，客户端应先检查 HTTP 状态码与 Content-Type）。
+        - 本期**不提供事件持久化、服务端事件重放或 `Last-Event-ID` 恢复**。普通断线重连后必须重新拉取快照对齐；服务端检测到 broadcast `Lagged` 时先发送 `resync-required`（`{"reason":"lagged"}`），收到后客户端立即执行完整快照对齐。
+        - 进程优雅退出（SIGTERM/SIGINT）时服务端会主动结束 SSE 流，客户端应按普通断线流程退避重连。
+
+        ## 事件清单与 payload Schema
+        - `stats`：`StatsTick`（统计帧含上一秒增量速率 `up_bytes_per_second`/`down_bytes_per_second`，无 `revision`）
+        - `log`：`LogLine`（前端按 `timestamp+level+message` 去重）
+        - `benchmark-started`：`BenchmarkRun`（任务登记时发送，无 `revision`）
+        - `benchmark-node-started`：`BenchmarkNodeStartedPayload`（`run_id,index,total,ip,port`）
+        - `benchmark-progress`：`BenchmarkProgressPayload`（`run_id,index,total,ip,port,result,revision`，仅在节点结果持久化成功后发送）
+        - `benchmark-done`：`BenchmarkRun`（任务结束时发送；**结束不等于成功**，前端必须检查 `status` 与 `error`；无 `revision`）
+        - `nodes-changed`：`NodesChangedPayload`（`items` 与 `revision`，注意与 `NodeList` 不同，不含 `configured_node`/`effective_node`）
+        - `node-updated`：`NodeUpdatedPayload`（`node` 与 `revision`，按 `ip+port` 精确更新）
+        - `status-changed`：`EngineStatus`（引擎状态或自动故障切换导致 `effective_node` 变化；无 `revision`）
+        - `config-changed`：`ConfigChangedPayload`（`revision` 与 `changed_fields`；`changed_fields` 含 `speed_url`/`speed_urls` 时必须同时刷新 `/speed-urls`）
+        - `resync-required`：`ResyncRequiredPayload`（`reason` 固定为 `"lagged"`）
+
+        完整 `{ "type": "...", "payload": ... }` 信封的 OpenAPI `oneOf` Schema 见 `components.schemas.SseEvent`（并通过下方 `x-event-schema` 引用）；
+        `x-sse-events` 则直接给出每个 `type` 对应的 `payload` Schema。原始 HTTP 响应体是按 SSE 帧拼接的文本流，故 `schema` 声明为 `string`。
+
+        迁移期旧 `/api/events` 不属于 v1 契约，最终发布版仅提供本端点。
+      parameters:
+        - name: Accept
+          in: header
+          required: false
+          description: 建议显式携带 `text/event-stream`
+          schema:
+            type: string
+            default: text/event-stream
+      responses:
+        '200':
+          description: SSE 事件流（保持打开直至客户端中止或服务端关闭）
+          content:
+            text/event-stream:
+              schema:
+                type: string
+                example: |-
+                  data: {"type":"status-changed","payload":{"running":true,"listen_addr":"127.0.0.1:10801","configured_node":"1.2.3.4:443","effective_node":"1.2.3.4:443","chain_addr":"","tunnel_pool_size":0,"last_error":null}}
+
+                  : keepalive
+              x-event-schema:
+                $ref: '#/components/schemas/SseEvent'
+              x-sse-events:
+                stats:
+                  $ref: '#/components/schemas/StatsTick'
+                log:
+                  $ref: '#/components/schemas/LogLine'
+                benchmark-started:
+                  $ref: '#/components/schemas/BenchmarkRun'
+                benchmark-node-started:
+                  $ref: '#/components/schemas/BenchmarkNodeStartedPayload'
+                benchmark-progress:
+                  $ref: '#/components/schemas/BenchmarkProgressPayload'
+                benchmark-done:
+                  $ref: '#/components/schemas/BenchmarkRun'
+                nodes-changed:
+                  $ref: '#/components/schemas/NodesChangedPayload'
+                node-updated:
+                  $ref: '#/components/schemas/NodeUpdatedPayload'
+                status-changed:
+                  $ref: '#/components/schemas/EngineStatus'
+                config-changed:
+                  $ref: '#/components/schemas/ConfigChangedPayload'
+                resync-required:
+                  $ref: '#/components/schemas/ResyncRequiredPayload'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+  /healthz:
+    get:
+      operationId: getHealth
+      tags: [Health]
+      summary: 进程存活探针（公开）
+      description: 只表示后端进程存活；引擎被用户主动停止后仍返回 200。不泄露版本或路径信息。
+      security: []
+      responses:
+        '200':
+          description: 进程存活
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthStatus'
+              example:
+                status: ok
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+  /readyz:
+    get:
+      operationId: getReadiness
+      tags: [Health]
+      summary: 就绪探针（公开）
+      description: 表示配置、Controller 与认证已初始化，可以接受管理请求。用户主动停止代理引擎不影响 readiness；响应不泄露版本或配置路径。
+      security: []
+      responses:
+        '200':
+          description: 控制面就绪
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadinessStatus'
+              example:
+                status: ready
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: "HS256 JWT。登录或改密后获取；除公开端点外均需在 `Authorization: Bearer <token>` 中携带。严禁放入 URL。"
+
+  parameters:
+    RunIdPath:
+      name: run_id
+      in: path
+      required: true
+      description: 测速任务 UUID（仅当前或最近一次任务可查询）
+      schema:
+        type: string
+        format: uuid
+    LogLimitQuery:
+      name: limit
+      in: query
+      required: false
+      description: 返回的最大日志条数，默认 200，范围 1–2000
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 2000
+        default: 200
+    LogLevelQuery:
+      name: level
+      in: query
+      required: false
+      description: 精确日志级别过滤；查询参数大小写不敏感（如 `info`、`Info`、`INFO` 等价），服务端归一为大写后与 `LogLine.level`（`TRACE/DEBUG/INFO/WARN/ERROR`）完全相等比较
+      schema:
+        type: string
+        enum: [TRACE, DEBUG, INFO, WARN, ERROR]
+        example: INFO
+    LogQueryQuery:
+      name: q
+      in: query
+      required: false
+      description: 对 `message` 的子串过滤（需 URL 编码）
+      schema:
+        type: string
+    SpeedUrlDeleteQuery:
+      name: url
+      in: query
+      required: true
+      allowReserved: false
+      description: 要删除的测速链接，必须百分号编码（`allowReserved=false`，标准查询参数编码）；长度按 Unicode 字符数计 1–2048（非字节数，与 PUT 一致、不计首尾空白裁剪差异）
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 2048
+
+  responses:
+    BadRequest:
+      description: 请求格式或业务校验失败（`malformed_json`、`validation_failed`、`invalid_config`、`invalid_speed_url`、`no_nodes_to_benchmark`）
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            validationFailed:
+              value:
+                type: urn:cloudnproxy:error:validation-failed
+                title: 请求参数无效
+                status: 400
+                detail: listen_port 必须在 1-65535 之间
+                code: validation_failed
+            invalidSpeedUrl:
+              value:
+                type: urn:cloudnproxy:error:invalid-speed-url
+                title: 测速链接无效
+                status: 400
+                detail: url 必须以 http:// 或 https:// 开头且不超过 2048 字符
+                code: invalid_speed_url
+            noNodesToBenchmark:
+              value:
+                type: urn:cloudnproxy:error:no-nodes-to-benchmark
+                title: 没有可测速的节点
+                status: 400
+                detail: 当前筛选条件下节点列表为空
+                code: no_nodes_to_benchmark
+    Unauthorized:
+      description: 缺少/失效 Bearer 令牌（`unauthorized`）或登录凭据错误（`invalid_credentials`）
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            unauthorized:
+              value:
+                type: urn:cloudnproxy:error:unauthorized
+                title: 未认证或令牌已失效
+                status: 401
+                detail: 请重新登录
+                code: unauthorized
+            invalidCredentials:
+              value:
+                type: urn:cloudnproxy:error:invalid-credentials
+                title: 用户名或密码不正确
+                status: 401
+                detail: 用户名或密码不正确
+                code: invalid_credentials
+    Forbidden:
+      description: 初始密码尚未修改（`password_change_required`，令牌有效但只能访问改密接口），或访问被禁止（如 CORS 预检被拒绝时返回 `forbidden`）
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            passwordChangeRequired:
+              value:
+                type: urn:cloudnproxy:error:password-change-required
+                title: 需要先修改初始密码
+                status: 403
+                detail: 请先调用 PUT /api/v1/auth/password 修改初始密码
+                code: password_change_required
+            forbidden:
+              value:
+                type: urn:cloudnproxy:error:forbidden
+                title: 禁止访问
+                status: 403
+                detail: CORS 预检不被允许
+                code: forbidden
+    NotFound:
+      description: 指定资源不存在（`not_found`、`node_not_found`、`speed_url_not_found`、`benchmark_not_found`）
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            nodeNotFound:
+              value:
+                type: urn:cloudnproxy:error:node-not-found
+                title: 节点不存在
+                status: 404
+                detail: 指定 ip:port 不在节点库中
+                code: node_not_found
+            benchmarkNotFound:
+              value:
+                type: urn:cloudnproxy:error:benchmark-not-found
+                title: 测速任务不存在
+                status: 404
+                detail: 没有该任务记录或进程已重启
+                code: benchmark_not_found
+            speedUrlNotFound:
+              value:
+                type: urn:cloudnproxy:error:speed-url-not-found
+                title: 测速链接不存在
+                status: 404
+                detail: 指定 url 不在候选列表中
+                code: speed_url_not_found
+    MethodNotAllowed:
+      description: 对已存在的路径使用了不支持的 HTTP 方法（`method_not_allowed`）
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            methodNotAllowed:
+              value:
+                type: urn:cloudnproxy:error:method-not-allowed
+                title: 请求方法不支持
+                status: 405
+                detail: 请求方法不支持
+                code: method_not_allowed
+    Conflict:
+      description: 配置版本冲突（`config_conflict`）或已有测速操作（`benchmark_running`）
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            configConflict:
+              value:
+                type: urn:cloudnproxy:error:config-conflict
+                title: 配置版本冲突
+                status: 409
+                detail: base_revision 与服务端当前 revision 不一致，请重新读取后合并
+                code: config_conflict
+            benchmarkRunning:
+              value:
+                type: urn:cloudnproxy:error:benchmark-running
+                title: 测速正在进行中
+                status: 409
+                detail: 请等待当前单节点或批量测速结束后再操作
+                code: benchmark_running
+    PayloadTooLarge:
+      description: 请求体超过 1 MiB 上限（`payload_too_large`）
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            payloadTooLarge:
+              value:
+                type: urn:cloudnproxy:error:payload-too-large
+                title: 请求体过大
+                status: 413
+                detail: 请求体超过 1 MiB 限制
+                code: payload_too_large
+    RateLimited:
+      description: 登录失败次数过多触发锁定（`rate_limited`）；响应必须携带 `Retry-After`
+      headers:
+        Retry-After:
+          description: 剩余锁定时间（秒），客户端必须至少等待该秒数后再重试（必带）
+          schema:
+            type: integer
+            minimum: 0
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            rateLimited:
+              value:
+                type: urn:cloudnproxy:error:rate-limited
+                title: 登录尝试过于频繁
+                status: 429
+                detail: 请 60 秒后再试
+                code: rate_limited
+    InternalError:
+      description: 本地处理或持久化失败（`internal_error`、`config_save_failed`、`apply_config_failed`、`rollback_failed`）；不泄露秘密、堆栈或配置全文
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            configSaveFailed:
+              value:
+                type: urn:cloudnproxy:error:config-save-failed
+                title: 配置保存失败
+                status: 500
+                detail: 无法原子写入配置文件
+                code: config_save_failed
+            rollbackFailed:
+              value:
+                type: urn:cloudnproxy:error:rollback-failed
+                title: 配置应用与回滚失败
+                status: 500
+                detail: 配置未生效且回滚旧状态失败，请查看服务端日志与 status.last_error
+                code: rollback_failed
+    BadGateway:
+      description: 外部服务返回错误或不可用（`upstream_failed`、`resolve_failed`、`update_check_failed`）
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            resolveFailed:
+              value:
+                type: urn:cloudnproxy:error:resolve-failed
+                title: 节点解析失败
+                status: 502
+                detail: 所有域名解析来源均失败
+                code: resolve_failed
+            updateCheckFailed:
+              value:
+                type: urn:cloudnproxy:error:update-check-failed
+                title: 更新检查失败
+                status: 502
+                detail: GitHub 返回非成功状态码或不可用
+                code: update_check_failed
+    GatewayTimeout:
+      description: 外部操作超时（`upstream_timeout`、`update_check_timeout`）
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            updateCheckTimeout:
+              value:
+                type: urn:cloudnproxy:error:update-check-timeout
+                title: 更新检查超时
+                status: 504
+                detail: 查询 GitHub Release 超时
+                code: update_check_timeout
+
+  schemas:
+    Problem:
+      type: object
+      description: |-
+        RFC 9457 Problem Details（`application/problem+json`），附加稳定机器可读字段 `code`。
+        客户端程序逻辑只依赖 `status` 与 `code`（下划线命名），`type` URN 使用连字符命名，不应解析 `type` 推导 `code`。
+      required: [type, title, status, detail, code]
+      properties:
+        type:
+          type: string
+          description: 问题类型 URI，形如 `urn:cloudnproxy:error:validation-failed`
+          example: urn:cloudnproxy:error:validation-failed
+        title:
+          type: string
+          description: 面向展示的简短标题（可能随版本本地化或调整，勿作逻辑判断）
+          example: 请求参数无效
+        status:
+          type: integer
+          description: HTTP 状态码
+          example: 400
+        detail:
+          type: string
+          description: 面向展示的具体原因说明（不含秘密、堆栈或配置全文）
+          example: listen_port 必须在 1-65535 之间
+        code:
+          type: string
+          description: 稳定的机器可读错误码
+          enum:
+            - malformed_json
+            - validation_failed
+            - invalid_config
+            - invalid_speed_url
+            - no_nodes_to_benchmark
+            - unauthorized
+            - invalid_credentials
+            - password_change_required
+            - forbidden
+            - not_found
+            - node_not_found
+            - speed_url_not_found
+            - benchmark_not_found
+            - method_not_allowed
+            - config_conflict
+            - benchmark_running
+            - payload_too_large
+            - rate_limited
+            - internal_error
+            - config_save_failed
+            - apply_config_failed
+            - rollback_failed
+            - upstream_failed
+            - resolve_failed
+            - update_check_failed
+            - upstream_timeout
+            - update_check_timeout
+
+    HealthStatus:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ok]
+
+    ReadinessStatus:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ready]
+
+    AuthState:
+      type: object
+      required: [username, version, api_version]
+      properties:
+        username:
+          type: string
+          description: 登录用户名提示
+          example: admin
+        version:
+          type: string
+          description: 后端程序版本
+          example: 0.3.0
+        api_version:
+          type: string
+          enum: [v1]
+          example: v1
+
+    LoginRequest:
+      type: object
+      additionalProperties: false
+      required: [username, password]
+      properties:
+        username:
+          type: string
+          minLength: 1
+        password:
+          type: string
+          writeOnly: true
+
+    PasswordChangeRequest:
+      type: object
+      additionalProperties: false
+      required: [new_password]
+      properties:
+        new_password:
+          type: string
+          minLength: 8
+          maxLength: 128
+          pattern: ^(?![0-9]+$)
+          writeOnly: true
+          description: 按传入原字符串校验：长度 8–128 个字符，不能为纯数字（服务端不做首尾空白 trim，纯数字判断基于原串）
+
+    LoginResult:
+      type: object
+      required: [token, username, must_change_password, expires_in]
+      properties:
+        token:
+          type: string
+          description: 新签发的 HS256 JWT；改密成功后旧令牌已全部失效，必须使用此 token
+        username:
+          type: string
+        must_change_password:
+          type: boolean
+          description: 为 true 时该令牌只能调用 PUT /api/v1/auth/password
+        expires_in:
+          type: integer
+          format: int64
+          minimum: 1
+          description: 令牌有效期（秒），默认 24 小时即 86400
+
+    EngineStatus:
+      type: object
+      required: [running, listen_addr, configured_node, effective_node, chain_addr, tunnel_pool_size, last_error]
+      properties:
+        running:
+          type: boolean
+          description: 引擎是否运行
+        listen_addr:
+          type: string
+          description: SOCKS5 实际监听地址（如 `127.0.0.1:10801`）
+        configured_node:
+          type: string
+          description: 持久化的配置节点，格式 `ip:port`（IPv6 为 `[ip]:port`，如 `1.2.3.4:443`、`[2001:db8::1]:443`）
+          example: 1.2.3.4:443
+        effective_node:
+          type: string
+          nullable: true
+          description: 当前引擎实际使用的节点；引擎停止时为 null。自动故障切换只改此值不改配置
+        chain_addr:
+          type: string
+          description: 一级链式代理地址；空字符串表示直连
+        tunnel_pool_size:
+          type: integer
+          minimum: 0
+          description: 当前缓存隧道数
+        last_error:
+          type: string
+          nullable: true
+          description: 最近一次生命周期错误；无错误时为 null，绝不包含凭据
+
+    StatsSnapshot:
+      type: object
+      description: 累计字节数与会话数为进程生命周期统计，`conns` 为当前活动连接数
+      required: [up_bytes, down_bytes, conns, sessions]
+      properties:
+        up_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        down_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        conns:
+          type: integer
+          format: int64
+          minimum: 0
+        sessions:
+          type: integer
+          format: int64
+          minimum: 0
+
+    StatsTick:
+      type: object
+      description: SSE `stats` 事件 payload；速率字段为上一秒增量，不是瞬时速率或累计值
+      required: [up_bytes, down_bytes, conns, sessions, up_bytes_per_second, down_bytes_per_second]
+      properties:
+        up_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        down_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        conns:
+          type: integer
+          format: int64
+          minimum: 0
+        sessions:
+          type: integer
+          format: int64
+          minimum: 0
+        up_bytes_per_second:
+          type: integer
+          format: int64
+          minimum: 0
+        down_bytes_per_second:
+          type: integer
+          format: int64
+          minimum: 0
+
+    EgressInfo:
+      type: object
+      required: [target, interface, via_tun]
+      properties:
+        target:
+          type: string
+          description: 被探测的目标 IP
+        interface:
+          type: string
+          description: 实际出接口名称；探测失败时为空字符串 `""`
+        via_tun:
+          type: boolean
+          description: 是否疑似经过 TUN/VPN 类网卡
+
+    StatusPayload:
+      type: object
+      required: [version, api_version, engine, stats, node_count, resolve_domain, egress, active_benchmark_id]
+      properties:
+        version:
+          type: string
+          description: 后端版本号
+        api_version:
+          type: string
+          enum: [v1]
+          description: 固定为 `v1`
+        engine:
+          $ref: '#/components/schemas/EngineStatus'
+        stats:
+          $ref: '#/components/schemas/StatsSnapshot'
+        node_count:
+          type: integer
+          minimum: 0
+        resolve_domain:
+          type: string
+        egress:
+          $ref: '#/components/schemas/EgressInfo'
+        active_benchmark_id:
+          type: string
+          nullable: true
+          description: 正在运行的单节点或批量测速任务 UUID；无活动任务时为 null
+
+    Node:
+      type: object
+      description: 节点记录；唯一键为 `ip` + `port`
+      required: [ip, port, region, entry_isp, exit_ip, exit_region, exit_isp, exit_asn, latency_ms, speed_mbps, measured_at]
+      properties:
+        ip:
+          type: string
+          description: 节点 IP
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+        region:
+          type: string
+          description: 地区，未知为空字符串
+        entry_isp:
+          type: string
+          description: 入口 ISP，未知为空字符串
+        exit_ip:
+          type: string
+          description: 出口 IP，未知为空字符串
+        exit_region:
+          type: string
+          description: 出口地区，未知为空字符串
+        exit_isp:
+          type: string
+          description: 出口 ISP，未知为空字符串
+        exit_asn:
+          type: string
+          description: 出口 ASN，未知为空字符串
+        latency_ms:
+          type: integer
+          nullable: true
+          description: 最近一次 CONNECT 延迟（毫秒），未测得为 null
+        speed_mbps:
+          type: number
+          format: double
+          nullable: true
+          description: 最近一次下行速度（Mbps），未测得为 null
+        measured_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: 最近一次测速时间（RFC 3339 UTC），未测得为 null
+
+    ConfigView:
+      type: object
+      description: |-
+        脱敏业务配置视图（永不包含 `t5_auth`）。客户端需维护本地已知 `revision`，并在收到更高 `revision` 时合并非 dirty 字段。
+        测速链接（`speed_url`/`speed_urls`）不在 ConfigView 中，由 `/speed-urls` 接口返回。
+      required:
+        - listen_host
+        - listen_port
+        - allow_lan
+        - resolve_domain
+        - auto_start
+        - fake_host
+        - t5_auth_configured
+        - max_conns
+        - chain_enabled
+        - chain_addr
+        - egress_interface
+        - connect_timeout_ms
+        - tcp_nodelay
+        - tunnel_pool
+        - auto_reconnect
+        - auto_switch
+        - log_level
+        - log_file
+        - revision
+        - configured_node
+      properties:
+        listen_host:
+          type: string
+          description: 入站监听地址；重启引擎生效
+        listen_port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+          description: 入站端口；重启引擎生效
+        allow_lan:
+          type: boolean
+          description: 允许局域网访问（SOCKS5 无入站认证，UI 必须提示风险）；重启引擎生效
+        resolve_domain:
+          type: string
+          description: 节点解析来源域名；下次解析使用，不重启引擎
+        auto_start:
+          type: boolean
+          description: 下次进程启动时是否自动启动引擎；新配置默认 true
+        fake_host:
+          type: string
+          description: 注入的伪 Host；重启引擎生效
+        t5_auth_configured:
+          type: boolean
+          readOnly: true
+          description: 是否已配置 T5 凭证（不返回凭证本身）
+        max_conns:
+          type: integer
+          minimum: 0
+          description: 最大并发连接数，0 表示不限；重启引擎生效
+        chain_enabled:
+          type: boolean
+          description: 是否启用 Chain 一级代理（与 chain_addr 成组校验）；重启引擎生效
+        chain_addr:
+          type: string
+          description: Chain 一级代理地址；重启引擎生效
+        egress_interface:
+          type: string
+          description: 出站网卡绑定：空字符串为自动物理网卡，`system` 为系统路由；重启引擎生效
+        connect_timeout_ms:
+          type: integer
+          format: int64
+          minimum: 0
+          description: 连接超时（毫秒）；重启引擎生效
+        tcp_nodelay:
+          type: boolean
+          description: 是否启用 TCP_NODELAY；重启引擎生效
+        tunnel_pool:
+          type: boolean
+          description: 是否启用隧道池；重启引擎生效
+        auto_reconnect:
+          type: boolean
+          description: 是否自动重连；重启引擎生效
+        auto_switch:
+          type: boolean
+          description: 是否允许连续失败时自动故障切换（仅改 effective_node）；重启引擎生效
+        log_level:
+          type: string
+          enum: [trace, debug, info, warn, error]
+          description: 配置日志过滤级别（小写枚举，区别于 `LogLine.level` 的大写枚举）；立即更新过滤器，不重启引擎
+        log_file:
+          type: string
+          description: 日志文件路径，空字符串表示关闭文件输出；立即切换，不重启引擎
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+          readOnly: true
+          description: 全局配置版本号（持久化 config_revision）
+        configured_node:
+          type: string
+          readOnly: true
+          description: 由内部 upstream/current_node 派生的配置节点，格式 `ip:port`（IPv6 为 `[ip]:port`）
+          example: 1.2.3.4:443
+
+    ConfigPutConfig:
+      type: object
+      additionalProperties: false
+      description: PUT 的 config 对象：17 个普通可写字段全部必填（`t5_auth` 唯一可缺省）
+      required:
+        - listen_host
+        - listen_port
+        - allow_lan
+        - resolve_domain
+        - auto_start
+        - fake_host
+        - max_conns
+        - chain_enabled
+        - chain_addr
+        - egress_interface
+        - connect_timeout_ms
+        - tcp_nodelay
+        - tunnel_pool
+        - auto_reconnect
+        - auto_switch
+        - log_level
+        - log_file
+      properties:
+        listen_host:
+          type: string
+        listen_port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+        allow_lan:
+          type: boolean
+        resolve_domain:
+          type: string
+        auto_start:
+          type: boolean
+        fake_host:
+          type: string
+        t5_auth:
+          type: string
+          nullable: true
+          minLength: 1
+          writeOnly: true
+          description: 非空字符串替换凭证，`null` 清除凭证，缺省保持不变；任何响应都不回传
+        max_conns:
+          type: integer
+          minimum: 0
+        chain_enabled:
+          type: boolean
+        chain_addr:
+          type: string
+        egress_interface:
+          type: string
+        connect_timeout_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        tcp_nodelay:
+          type: boolean
+        tunnel_pool:
+          type: boolean
+        auto_reconnect:
+          type: boolean
+        auto_switch:
+          type: boolean
+        log_level:
+          type: string
+          enum: [trace, debug, info, warn, error]
+        log_file:
+          type: string
+
+    ConfigPatchConfig:
+      type: object
+      additionalProperties: false
+      description: PATCH 的 config 对象：只更新出现的字段；除 `t5_auth` 外任何字段均不可为 `null`
+      properties:
+        listen_host:
+          type: string
+        listen_port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+        allow_lan:
+          type: boolean
+        resolve_domain:
+          type: string
+        auto_start:
+          type: boolean
+        fake_host:
+          type: string
+        t5_auth:
+          type: string
+          nullable: true
+          minLength: 1
+          writeOnly: true
+          description: 非空字符串替换凭证，`null` 清除凭证，缺省保持不变；清除或替换都会重启引擎并进入同一回滚流程
+        max_conns:
+          type: integer
+          minimum: 0
+        chain_enabled:
+          type: boolean
+        chain_addr:
+          type: string
+        egress_interface:
+          type: string
+        connect_timeout_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        tcp_nodelay:
+          type: boolean
+        tunnel_pool:
+          type: boolean
+        auto_reconnect:
+          type: boolean
+        auto_switch:
+          type: boolean
+        log_level:
+          type: string
+          enum: [trace, debug, info, warn, error]
+        log_file:
+          type: string
+
+    ConfigPutRequest:
+      type: object
+      additionalProperties: false
+      required: [base_revision, config]
+      properties:
+        base_revision:
+          type: integer
+          format: int64
+          minimum: 1
+          description: 客户端持有的全局配置版本；小于 1（如 0）返回 400 `validation_failed`；不等于当前版本返回 409 `config_conflict`
+        config:
+          $ref: '#/components/schemas/ConfigPutConfig'
+
+    ConfigPatchRequest:
+      type: object
+      additionalProperties: false
+      required: [base_revision, config]
+      properties:
+        base_revision:
+          type: integer
+          format: int64
+          minimum: 1
+          description: 客户端持有的全局配置版本；小于 1（如 0）返回 400 `validation_failed`；不等于当前版本返回 409 `config_conflict`
+        config:
+          $ref: '#/components/schemas/ConfigPatchConfig'
+
+    NodeList:
+      type: object
+      required: [items, configured_node, effective_node, revision]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Node'
+        configured_node:
+          type: string
+          description: 用户持久化的节点（重启后使用），格式 `ip:port`（IPv6 为 `[ip]:port`）
+          example: 1.2.3.4:443
+        effective_node:
+          type: string
+          nullable: true
+          description: 引擎当前实际节点；引擎停止时为 null
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+
+    NodeResolveRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        domain:
+          type: string
+          description: 要解析的域名；省略时使用配置的 `resolve_domain`
+
+    ResolveResult:
+      type: object
+      required: [domain, resolved_count, resolved_items, nodes]
+      properties:
+        domain:
+          type: string
+          description: 实际用于解析的域名
+        resolved_count:
+          type: integer
+          minimum: 0
+          description: 本次解析所得记录数（等于 `resolved_items` 长度）
+        resolved_items:
+          type: array
+          description: 本次解析得到的节点（合并前的本次结果）
+          items:
+            $ref: '#/components/schemas/Node'
+        nodes:
+          $ref: '#/components/schemas/NodeList'
+
+    NodeTargetRequest:
+      type: object
+      additionalProperties: false
+      required: [ip]
+      properties:
+        ip:
+          type: string
+          minLength: 1
+          description: 节点 IP（必须已存在于节点库）
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+          default: 443
+          description: 节点端口，缺省为 443
+
+    NodeSelection:
+      type: object
+      required: [configured_node, effective_node, engine, revision]
+      properties:
+        configured_node:
+          type: string
+          description: 最新持久化节点，格式 `ip:port`（IPv6 为 `[ip]:port`）
+          example: 1.2.3.4:443
+        effective_node:
+          type: string
+          nullable: true
+          description: 引擎停止时为 null
+        engine:
+          $ref: '#/components/schemas/EngineStatus'
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+
+    BenchResult:
+      type: object
+      description: 单次测速结论。`status=failed` 表示节点不可达等业务失败，而非 HTTP 请求失败
+      required: [status, latency_ms, speed_mbps, bytes, duration_ms, url, region, entry_isp, exit_ip, exit_region, exit_isp, exit_asn, error]
+      properties:
+        status:
+          type: string
+          enum: [success, failed]
+        latency_ms:
+          type: integer
+          nullable: true
+          description: CONNECT 延迟（毫秒），失败时可为 null
+        speed_mbps:
+          type: number
+          format: double
+          nullable: true
+          description: 下行速度（Mbps），失败时可为 null
+        bytes:
+          type: integer
+          format: int64
+          minimum: 0
+          description: 实际下载字节数
+        duration_ms:
+          type: integer
+          format: int64
+          nullable: true
+          description: 下载耗时（毫秒）
+        url:
+          type: string
+          description: 实际使用的测速链接
+        region:
+          type: string
+        entry_isp:
+          type: string
+        exit_ip:
+          type: string
+        exit_region:
+          type: string
+        exit_isp:
+          type: string
+        exit_asn:
+          type: string
+        error:
+          type: string
+          nullable: true
+          description: 失败原因（不含认证头）；成功时为 null
+
+    BenchmarkRun:
+      type: object
+      description: |-
+        单节点或批量测速任务快照（内存态，仅保留当前/最近一次）。
+        节点不可达等测速失败只增加 `failed` 计数，`status` 仍为 `completed`；`status=failed` 仅用于任务自身异常或结果持久化/自动选优提交失败。
+        单节点任务：`kind=single`、`total=1`、`only_missing=null`、`auto_pick=false`、完成后 `result` 携带 BenchResult。
+        批量任务：`result` 恒为 null，逐节点结果通过 `/nodes` 与事件获取。
+      required: [run_id, kind, status, total, completed, succeeded, failed, current_ip, current_port, only_missing, auto_pick, result, started_at, finished_at, error]
+      properties:
+        run_id:
+          type: string
+          format: uuid
+        kind:
+          type: string
+          enum: [single, batch]
+        status:
+          type: string
+          enum: [running, completed, failed]
+          description: failed 仅表示任务自身或持久化失败
+        total:
+          type: integer
+          minimum: 0
+          description: 计划测速节点总数；单节点任务固定为 1
+        completed:
+          type: integer
+          minimum: 0
+          description: 已完成的节点数
+        succeeded:
+          type: integer
+          minimum: 0
+          description: 测速成功（BenchResult.status=success）且已持久化的节点数
+        failed:
+          type: integer
+          minimum: 0
+          description: 测速失败（节点不可达等）的节点计数
+        current_ip:
+          type: string
+          nullable: true
+          description: 当前/目标节点 IP；无则 null
+        current_port:
+          type: integer
+          nullable: true
+          minimum: 1
+          maximum: 65535
+          description: 当前/目标节点端口；无则 null
+        only_missing:
+          type: boolean
+          nullable: true
+          description: 批量任务创建参数；单节点任务固定为 null
+        auto_pick:
+          type: boolean
+          description: 批量任务是否测速后自动选优；单节点任务固定为 false
+        result:
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/BenchResult'
+          description: 已完成的单节点任务携带结果；批量任务或未完成单节点任务为 null
+        started_at:
+          type: string
+          format: date-time
+          description: 任务创建时间（RFC 3339 UTC）
+        finished_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: 任务结束时间（RFC 3339 UTC），未结束为 null
+        error:
+          type: string
+          nullable: true
+          description: 仅任务自身异常或持久化失败时写入；正常完成（含部分节点测速失败）为 null
+
+    BenchmarkRunCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [only_missing, auto_pick]
+      properties:
+        only_missing:
+          type: boolean
+          description: 是否仅测没有测速结果的节点；必须显式传入 true/false
+        auto_pick:
+          type: boolean
+          description: 测速完成后是否自动持久化选择最优节点；必须显式传入 true/false
+
+    SpeedUrlList:
+      type: object
+      required: [current, items, revision]
+      properties:
+        current:
+          type: string
+          description: 当前使用的测速链接（恒为非空 string）
+        items:
+          type: array
+          minItems: 1
+          description: 候选测速链接列表（恒非空）
+          items:
+            type: string
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+
+    SpeedUrlSelectRequest:
+      type: object
+      additionalProperties: false
+      required: [url]
+      properties:
+        url:
+          type: string
+          minLength: 1
+          maxLength: 2048
+          pattern: ^https?://
+          description: 仅允许 `http://` 或 `https://` 开头，长度按 Unicode 字符数计 1–2048（非字节数，不计首尾空白裁剪差异，与 DELETE 一致），不含空白字符
+
+    InterfaceInfo:
+      type: object
+      required: [name, index, ipv4, description, media, is_up, is_tun, is_virtual, is_loopback]
+      properties:
+        name:
+          type: string
+        index:
+          type: integer
+          minimum: 0
+          description: 接口索引（Windows 绑定用）
+        ipv4:
+          type: string
+          description: 首个 IPv4 地址，可能为空字符串
+        description:
+          type: string
+        media:
+          type: string
+        is_up:
+          type: boolean
+        is_tun:
+          type: boolean
+          description: 是否隧道类网卡（TUN/TAP/VPN）
+        is_virtual:
+          type: boolean
+        is_loopback:
+          type: boolean
+
+    InterfaceList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/InterfaceInfo'
+
+    LogLine:
+      type: object
+      required: [timestamp, level, message]
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+          description: 日志时间（RFC 3339 UTC）
+        level:
+          type: string
+          enum: [TRACE, DEBUG, INFO, WARN, ERROR]
+          description: 日志行输出级别（恒为大写；与 GET /logs 的 level 参数区分，后者查询时大小写不敏感）
+        message:
+          type: string
+
+    LogList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          description: 日志行，按时间从旧到新排列
+          items:
+            $ref: '#/components/schemas/LogLine'
+
+    UpdateInfo:
+      type: object
+      required: [has_update, current, latest, url, published_at, notes]
+      properties:
+        has_update:
+          type: boolean
+        current:
+          type: string
+          description: 当前版本，如 `0.2.1`
+        latest:
+          type: string
+          description: 最新版本标签，如 `v0.3.0`
+        url:
+          type: string
+          description: Release 页面地址（前端打开须使用 `target="_blank" rel="noopener noreferrer"`）
+        published_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: 发布时间（RFC 3339 UTC），无发布时间时为 null
+        notes:
+          type: string
+          description: Release 说明（Markdown），可能为空字符串；前端必须转义，禁止直接写入 innerHTML
+
+    ResetRequest:
+      type: object
+      additionalProperties: false
+      required: [confirmation]
+      properties:
+        confirmation:
+          type: string
+          enum: [RESET]
+          description: 必须严格等于字符串 `RESET`
+
+    ResetResult:
+      type: object
+      required: [config, engine]
+      properties:
+        config:
+          $ref: '#/components/schemas/ConfigView'
+        engine:
+          $ref: '#/components/schemas/EngineStatus'
+
+    BenchmarkNodeStartedPayload:
+      type: object
+      description: SSE `benchmark-node-started` payload
+      required: [run_id, index, total, ip, port]
+      properties:
+        run_id:
+          type: string
+          format: uuid
+        index:
+          type: integer
+          minimum: 0
+          description: 当前节点在任务中的序号
+        total:
+          type: integer
+          minimum: 0
+        ip:
+          type: string
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+
+    BenchmarkProgressPayload:
+      type: object
+      description: SSE `benchmark-progress` payload（仅在结果持久化成功后发送）
+      required: [run_id, index, total, ip, port, result, revision]
+      properties:
+        run_id:
+          type: string
+          format: uuid
+        index:
+          type: integer
+          minimum: 0
+        total:
+          type: integer
+          minimum: 0
+        ip:
+          type: string
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+        result:
+          $ref: '#/components/schemas/BenchResult'
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+          description: 该次节点结果持久化后的全局配置版本
+
+    NodesChangedPayload:
+      type: object
+      description: SSE `nodes-changed` payload（注意不含 configured_node/effective_node）
+      required: [items, revision]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Node'
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+
+    NodeUpdatedPayload:
+      type: object
+      description: SSE `node-updated` payload（携带完整节点身份，按 ip+port 精确合并）
+      required: [node, revision]
+      properties:
+        node:
+          $ref: '#/components/schemas/Node'
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+
+    ConfigChangedPayload:
+      type: object
+      description: SSE `config-changed` payload
+      required: [revision, changed_fields]
+      properties:
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+        changed_fields:
+          type: array
+          description: 本次变更的配置字段名（snake_case）；含 `speed_url`/`speed_urls` 时客户端必须同时刷新 `/speed-urls`
+          items:
+            type: string
+          example: [listen_port, speed_url]
+
+    ResyncRequiredPayload:
+      type: object
+      description: SSE `resync-required` payload（broadcast Lagged 时服务端先发此帧）
+      required: [reason]
+      properties:
+        reason:
+          type: string
+          enum: [lagged]
+
+    SseEvent:
+      description: SSE `data:` 行中的 JSON 信封（解码后的 JSON 对象，非 SSE 原始文本帧）；按 `type` 区分联合类型
+      oneOf:
+        - $ref: '#/components/schemas/SseStatsEvent'
+        - $ref: '#/components/schemas/SseLogEvent'
+        - $ref: '#/components/schemas/SseBenchmarkStartedEvent'
+        - $ref: '#/components/schemas/SseBenchmarkNodeStartedEvent'
+        - $ref: '#/components/schemas/SseBenchmarkProgressEvent'
+        - $ref: '#/components/schemas/SseBenchmarkDoneEvent'
+        - $ref: '#/components/schemas/SseNodesChangedEvent'
+        - $ref: '#/components/schemas/SseNodeUpdatedEvent'
+        - $ref: '#/components/schemas/SseStatusChangedEvent'
+        - $ref: '#/components/schemas/SseConfigChangedEvent'
+        - $ref: '#/components/schemas/SseResyncRequiredEvent'
+      discriminator:
+        propertyName: type
+        mapping:
+          stats: '#/components/schemas/SseStatsEvent'
+          log: '#/components/schemas/SseLogEvent'
+          benchmark-started: '#/components/schemas/SseBenchmarkStartedEvent'
+          benchmark-node-started: '#/components/schemas/SseBenchmarkNodeStartedEvent'
+          benchmark-progress: '#/components/schemas/SseBenchmarkProgressEvent'
+          benchmark-done: '#/components/schemas/SseBenchmarkDoneEvent'
+          nodes-changed: '#/components/schemas/SseNodesChangedEvent'
+          node-updated: '#/components/schemas/SseNodeUpdatedEvent'
+          status-changed: '#/components/schemas/SseStatusChangedEvent'
+          config-changed: '#/components/schemas/SseConfigChangedEvent'
+          resync-required: '#/components/schemas/SseResyncRequiredEvent'
+
+    SseStatsEvent:
+      type: object
+      required: [type, payload]
+      properties:
+        type:
+          type: string
+          enum: [stats]
+        payload:
+          $ref: '#/components/schemas/StatsTick'
+
+    SseLogEvent:
+      type: object
+      required: [type, payload]
+      properties:
+        type:
+          type: string
+          enum: [log]
+        payload:
+          $ref: '#/components/schemas/LogLine'
+
+    SseBenchmarkStartedEvent:
+      type: object
+      required: [type, payload]
+      properties:
+        type:
+          type: string
+          enum: [benchmark-started]
+        payload:
+          $ref: '#/components/schemas/BenchmarkRun'
+
+    SseBenchmarkNodeStartedEvent:
+      type: object
+      required: [type, payload]
+      properties:
+        type:
+          type: string
+          enum: [benchmark-node-started]
+        payload:
+          $ref: '#/components/schemas/BenchmarkNodeStartedPayload'
+
+    SseBenchmarkProgressEvent:
+      type: object
+      required: [type, payload]
+      properties:
+        type:
+          type: string
+          enum: [benchmark-progress]
+        payload:
+          $ref: '#/components/schemas/BenchmarkProgressPayload'
+
+    SseBenchmarkDoneEvent:
+      type: object
+      required: [type, payload]
+      properties:
+        type:
+          type: string
+          enum: [benchmark-done]
+        payload:
+          $ref: '#/components/schemas/BenchmarkRun'
+
+    SseNodesChangedEvent:
+      type: object
+      required: [type, payload]
+      properties:
+        type:
+          type: string
+          enum: [nodes-changed]
+        payload:
+          $ref: '#/components/schemas/NodesChangedPayload'
+
+    SseNodeUpdatedEvent:
+      type: object
+      required: [type, payload]
+      properties:
+        type:
+          type: string
+          enum: [node-updated]
+        payload:
+          $ref: '#/components/schemas/NodeUpdatedPayload'
+
+    SseStatusChangedEvent:
+      type: object
+      required: [type, payload]
+      properties:
+        type:
+          type: string
+          enum: [status-changed]
+        payload:
+          $ref: '#/components/schemas/EngineStatus'
+
+    SseConfigChangedEvent:
+      type: object
+      required: [type, payload]
+      properties:
+        type:
+          type: string
+          enum: [config-changed]
+        payload:
+          $ref: '#/components/schemas/ConfigChangedPayload'
+
+    SseResyncRequiredEvent:
+      type: object
+      required: [type, payload]
+      properties:
+        type:
+          type: string
+          enum: [resync-required]
+        payload:
+          $ref: '#/components/schemas/ResyncRequiredPayload'
