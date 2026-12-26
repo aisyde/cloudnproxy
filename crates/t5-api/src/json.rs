@@ -57,13 +57,14 @@ where
     type Rejection = ApiError;
 
     async fn from_request(req: Request, _state: &S) -> Result<Self, Self::Rejection> {
-        if let Some(len) = req
+        let declared_len = req
             .headers()
             .get(header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<usize>().ok())
-        {
+            .and_then(|s| s.trim().parse::<usize>().ok());
+        if let Some(len) = declared_len {
             if len > MAX_BODY_BYTES {
+                drain_oversized_body(req.into_body(), len).await;
                 return Err(ApiError::payload_too_large());
             }
         }
@@ -362,5 +363,27 @@ mod tests {
         let err = ApiJson::<Sample>::from_request(req, &()).await.err().unwrap();
         assert_eq!(err.status, StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(err.code, "payload_too_large");
+    }
+
+    #[tokio::test]
+    async fn json_extractor_drains_declared_oversize_body() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let reads = Arc::new(AtomicUsize::new(0));
+        let seen = reads.clone();
+        let chunk = axum::body::Bytes::from(vec![b' '; 64 * 1024]);
+        let stream = tokio_stream::iter((0..20).map(move |_| {
+            seen.fetch_add(1, Ordering::Relaxed);
+            Ok::<_, std::io::Error>(chunk.clone())
+        }));
+        let req = Request::builder()
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_LENGTH, (20 * 64 * 1024).to_string())
+            .body(Body::from_stream(stream))
+            .unwrap();
+        let err = ApiJson::<Sample>::from_request(req, &()).await.err().unwrap();
+        assert_eq!(err.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(err.code, "payload_too_large");
+        assert_eq!(reads.load(Ordering::Relaxed), 20);
     }
 }
