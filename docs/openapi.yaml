@@ -509,20 +509,20 @@ paths:
       summary: 获取当前或最近一次测速任务
       description: |-
         返回当前正在运行或最近一次完成的单节点/批量任务（内存中仅保留当前/最近一次）。
-        无记录返回 404 `benchmark_not_found`（前端快照对齐时应将其视为“无任务记录”，而非连接失败）。
+        无记录返回 200 与 JSON `null`（前端按无任务记录处理，避免控制台 404 噪声）。
       responses:
         '200':
           description: 当前或最近一次测速任务快照
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/BenchmarkRun'
+                nullable: true
+                allOf:
+                  - $ref: '#/components/schemas/BenchmarkRun'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
-        '404':
-          $ref: '#/components/responses/NotFound'
         '405':
           $ref: '#/components/responses/MethodNotAllowed'
   /api/v1/benchmark-runs/{run_id}:
@@ -1956,10 +1956,16 @@ components:
 
     InterfaceInfo:
       type: object
-      required: [name, index, ipv4, description, media, is_up, is_tun, is_virtual, is_loopback]
+      required: [name, id, guid, index, ipv4, description, media, is_up, is_tun, is_virtual, is_loopback]
       properties:
         name:
           type: string
+        id:
+          type: string
+          description: 稳定接口标识（Windows 为带花括号的 InterfaceGuid，Linux 为接口名）；客户端应将其作为选项值
+        guid:
+          type: string
+          description: Windows InterfaceGuid（Linux 为空字符串）
         index:
           type: integer
           minimum: 0

@@ -43,6 +43,8 @@ export function createAppState() {
     config: null,
     serverConfig: null,
     revision: 0,
+    formBaseRevision: 0,
+    latestServerRevision: 0,
     dirtyFields: {},
     configConflicts: [],
     conflictInfo: null,
@@ -89,6 +91,7 @@ export function createAppState() {
 
     applyConfigSnapshot(cfg, { forceClean = false } = {}) {
       if (!cfg || typeof cfg !== 'object') return;
+      state.latestServerRevision = Math.max(state.latestServerRevision, Number(cfg.revision) || 0);
       state.advanceRevision(cfg.revision);
       if (forceClean) {
         state.dirtyFields = {};
@@ -96,6 +99,7 @@ export function createAppState() {
         state.conflictInfo = null;
         state.serverConfig = { ...cfg };
         state.config = { ...cfg };
+        state.formBaseRevision = Number(cfg.revision) || 0;
         return;
       }
       const dirty = { ...state.dirtyFields };
@@ -106,6 +110,9 @@ export function createAppState() {
       const { config, conflicts } = mergeConfigSnapshot(state.serverConfig || state.config || {}, cfg, dirty);
       state.serverConfig = { ...cfg };
       state.config = config;
+      if (Object.keys(state.dirtyFields).length === 0) {
+        state.formBaseRevision = state.latestServerRevision;
+      }
       const set = new Set([...state.configConflicts, ...conflicts]);
       // 仅保留仍处于 dirty 且与服务端当前值不一致的冲突；本端刚提交的字段不再算冲突
       state.configConflicts = Array.from(set).filter((k) =>
@@ -113,6 +120,9 @@ export function createAppState() {
     },
 
     setDirtyField(field, value) {
+      if (Object.keys(state.dirtyFields).length === 0) {
+        state.formBaseRevision = state.latestServerRevision || state.config?.revision || state.revision || 0;
+      }
       if (state.config && field in state.config && state.serverConfig && value === state.serverConfig[field]) {
         delete state.dirtyFields[field];
         state.configConflicts = state.configConflicts.filter((k) => k !== field);
@@ -120,12 +130,16 @@ export function createAppState() {
         state.dirtyFields[field] = value;
       }
       if (state.config) state.config[field] = value;
+      if (Object.keys(state.dirtyFields).length === 0) {
+        state.formBaseRevision = state.latestServerRevision;
+      }
     },
 
     clearDirtyFields() {
       state.dirtyFields = {};
       state.configConflicts = [];
       state.conflictInfo = null;
+      state.formBaseRevision = state.latestServerRevision;
       if (state.serverConfig) {
         const revision = state.config?.revision;
         state.config = { ...state.serverConfig, revision: Math.max(revision || 0, state.serverConfig.revision || 0) };
@@ -199,6 +213,8 @@ export function createAppState() {
       state.config = null;
       state.serverConfig = null;
       state.revision = 0;
+      state.formBaseRevision = 0;
+      state.latestServerRevision = 0;
       state.dirtyFields = {};
       state.configConflicts = [];
       state.conflictInfo = null;

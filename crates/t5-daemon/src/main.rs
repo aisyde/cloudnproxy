@@ -555,6 +555,11 @@ async fn main() -> ExitCode {
         bg_tasks.push(tokio::spawn(async move {
             // 探测前读取最新配置与引擎实时上游，避免使用启动时的旧快照。
             let cur_cfg = ctrl.config().await;
+            // chain 模式下流量走 本机 → chain 代理 → T5，直连探测的结果没有参考意义，
+            // 还会在 chain 慢时白等 2 秒并打印“出站路径探测超时”，直接跳过。
+            if cur_cfg.chain_enabled && !cur_cfg.chain_addr.trim().is_empty() {
+                return;
+            }
             let (es, _) = ctrl.engine_snapshot().await;
             let upstream = if es.running && !es.upstream.trim().is_empty() {
                 es.upstream

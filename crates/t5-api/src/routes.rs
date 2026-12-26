@@ -270,13 +270,12 @@ async fn start_benchmark_run(
 
 async fn latest_benchmark_run(
     State(state): State<AppState>,
-) -> Result<Json<BenchmarkRunDto>, ApiError> {
-    state
+) -> Json<Option<BenchmarkRunDto>> {
+    Json(state
         .ctrl
         .latest_benchmark_run()
         .await
-        .map(|r| Json(crate::mapping::benchmark_run_dto(&r, None)))
-        .ok_or_else(|| ApiError::not_found("benchmark_not_found", "暂无测速任务记录"))
+        .map(|r| crate::mapping::benchmark_run_dto(&r, None)))
 }
 
 async fn get_benchmark_run(

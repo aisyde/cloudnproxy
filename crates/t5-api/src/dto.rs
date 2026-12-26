@@ -296,6 +296,8 @@ pub struct ResetResult {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InterfaceInfoDto {
     pub name: String,
+    pub id: String,
+    pub guid: String,
     pub index: u32,
     pub ipv4: String,
     pub description: String,

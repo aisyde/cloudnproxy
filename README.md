@@ -939,6 +939,8 @@ auto-config.cmd
 
 首次运行会在脚本同目录生成最小 `config.toml`（`config_revision = 1`、`auto_start = true`、`[web] enabled = true` / `listen = "127.0.0.1:10110"`），然后前台启动 `t5d.exe`；已有 `config.toml` 不会被覆盖。`auto-config.cmd --no-start` 只生成配置、不启动，`auto-config.cmd <config.toml 路径>` 可指定配置文件位置。
 
+在 `auto-config.cmd` 前台运行时按 Ctrl+C，cmd.exe 会显示 `Terminate batch job (Y/N)?`。这是 Windows 对批处理的固有提示：`t5d.exe` 已收到控制事件并正常退出，不会残留进程；选 `N` 可让脚本打印退出码，选 `Y` 会由 cmd 强制结束批处理（退出码 255）。非交互场景请直接用 `t5d.exe -f config.toml -log info` 前台运行，或改用 PowerShell 直接启动。
+
 **手动前台运行**（PowerShell）：
 
 ```powershell

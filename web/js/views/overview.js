@@ -23,23 +23,28 @@ export function createOverviewView(ctx) {
     if (!sel) return;
     const cur = state.config?.egress_interface ?? '';
     const prevFocus = document.activeElement === sel;
+    const chainOn = Boolean(state.config?.chain_enabled && state.config?.chain_addr);
+    const autoText = chainOn
+      ? `自动（经链式代理 ${state.config.chain_addr}）`
+      : '自动（物理网卡，绕过 TUN）';
     const opts = [
-      el('option', { value: '', textContent: '自动（物理网卡，绕过 TUN）' }),
+      el('option', { value: '', textContent: autoText }),
       el('option', { value: 'system', textContent: '跟随系统路由（可能被 TUN 接管）' }),
     ];
-    const names = new Set(['', 'system']);
+    const ids = new Set(['', 'system']);
     for (const item of state.interfaces || []) {
-      if (!item?.name || names.has(item.name)) continue;
-      names.add(item.name);
+      const id = item?.id ?? item?.name;
+      if (!item?.name || ids.has(id)) continue;
+      ids.add(id);
       const kind = item.is_tun ? 'TUN' : (item.is_virtual ? '虚拟' : '物理');
       const extra = item.ipv4 ? `，${item.ipv4}` : '';
       const down = item.is_up ? '' : '，未启用';
       opts.push(el('option', {
-        value: item.name,
+        value: id,
         textContent: `${item.name}（${kind}${extra}${down}）`,
       }));
     }
-    if (cur && !names.has(cur)) {
+    if (cur && !ids.has(cur)) {
       opts.push(el('option', { value: cur, textContent: `${cur}（未检测到）` }));
     }
     sel.replaceChildren(...opts);
@@ -53,7 +58,7 @@ export function createOverviewView(ctx) {
     const sel = $('egressSel');
     if (sel) sel.disabled = true;
     try {
-      let base = state.revision || state.config?.revision || 1;
+      let base = state.formBaseRevision || state.config?.revision || 1;
       try {
         const updated = await api.patchConfig(base, { egress_interface: iface });
         sync.acceptConfig(updated);
@@ -104,6 +109,11 @@ export function createOverviewView(ctx) {
     if (!box) return;
     const egr = state.status?.egress || state.status?.engine?.egress;
     const nodes = [];
+    if (state.config?.chain_enabled && state.config?.chain_addr) {
+      nodes.push(el('span', { className: 'egress-ok', textContent: `链路：本机 → 链式代理 ${state.config.chain_addr} → T5 节点` }));
+      box.replaceChildren(...nodes);
+      return;
+    }
     if (!egr || !egr.interface) {
       nodes.push(el('span', {
         className: 'dim',

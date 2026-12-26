@@ -439,10 +439,10 @@ async fn business_endpoints_config_nodes_speedurls_reset_benchmark() {
     assert_eq!(sel["configured_node"], "1.2.3.4:443");
     assert_eq!(sel["effective_node"], serde_json::Value::Null);
 
-    // 节点存在时 latest 测速任务为 404
+    // 节点存在时 latest 也不存在测速任务：200 + null（不产生控制台 404 噪声）
     let r = send(&app, req_json("GET", "/api/v1/benchmark-runs/latest", Some(&token), "")).await;
-    assert_eq!(r.status(), StatusCode::NOT_FOUND);
-    assert_eq!(body_json(r).await["code"], "benchmark_not_found");
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(body_json(r).await, serde_json::Value::Null);
     let r = send(&app, req_json("GET", "/api/v1/benchmark-runs/missing-id", Some(&token), "")).await;
     assert_eq!(body_json(r).await["code"], "benchmark_not_found");
 

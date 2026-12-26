@@ -98,7 +98,10 @@ export function createConnectionView(ctx) {
       if (!state.config) hint.textContent = '正在加载配置…';
       else if (dirtyCount || t5Dirty) {
         const names = Object.keys(state.dirtyFields).map(fieldLabel).join('、');
-        hint.textContent = `未保存修改 ${dirtyCount + (t5Dirty ? 1 : 0)} 项${names ? '：' + names : ''}${t5Dirty ? (names ? '、' : '') + 'T5Auth 凭证' : ''}（基准 revision ${state.revision || state.config.revision}）`;
+        hint.textContent = `未保存修改 ${dirtyCount + (t5Dirty ? 1 : 0)} 项${names ? '：' + names : ''}${t5Dirty ? (names ? '、' : '') + 'T5Auth 凭证' : ''}（基准 revision ${state.formBaseRevision || state.config.revision}）`;
+        if (dirtyCount && state.latestServerRevision > state.formBaseRevision) {
+          hint.textContent += ` ⚠ 服务端配置已更新（最新 revision ${state.latestServerRevision}）；保存时如冲突将提示重新应用或放弃本地修改`;
+        }
       } else {
         hint.textContent = `已与服务端同步（revision ${state.config.revision}，全局已知 ${state.revision}）`;
       }
@@ -123,8 +126,8 @@ export function createConnectionView(ctx) {
     if (!visible) return;
 
     const server = state.serverConfig || {};
-    const baseRev = state.conflictInfo?.baseRevision ?? state.config?.revision ?? '—';
-    const serverRev = state.conflictInfo?.serverRevision ?? server.revision ?? state.revision;
+    const baseRev = state.conflictInfo?.baseRevision ?? state.formBaseRevision ?? state.config?.revision ?? '—';
+    const serverRev = state.conflictInfo?.serverRevision ?? state.latestServerRevision ?? server.revision;
     if ($('conflictTitle')) {
       $('conflictTitle').textContent = `配置版本冲突（服务端 revision ${serverRev}，本地提交基准 ${baseRev}）`;
     }
@@ -191,7 +194,7 @@ export function createConnectionView(ctx) {
     const errMsg = validatePatch(patch);
     if (errMsg) { toast(errMsg); return false; }
 
-    const baseRevision = explicitBaseRevision ?? state.revision ?? state.config?.revision ?? 1;
+    const baseRevision = explicitBaseRevision ?? (state.formBaseRevision || state.config?.revision || state.revision || 1);
     saving = true;
     renderActionBar();
     try {
@@ -264,6 +267,7 @@ export function createConnectionView(ctx) {
     if (!serverCfg) return;
     state.applyConfigSnapshot(serverCfg); // 同步服务端 clean 字段并保留本地 dirty
     const serverRevision = serverCfg.revision;
+    state.formBaseRevision = serverRevision;
     state.conflictInfo = null;
     state.configConflicts = [];
     renderForm();

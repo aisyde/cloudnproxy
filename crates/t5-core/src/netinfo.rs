@@ -56,6 +56,10 @@ const TUN_HINTS: &[&str] = &[
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct InterfaceInfo {
     pub name: String,
+    /// 稳定绑定 ID（Windows 为 InterfaceGuid，Linux 为接口名）；前端选项的 value 使用它
+    pub id: String,
+    /// Windows 接口 GUID（Linux 为空）
+    pub guid: String,
     /// 接口索引（Windows 绑定用）
     pub index: u32,
     /// 首个 IPv4 地址，可能为空
@@ -177,7 +181,7 @@ pub fn list_interfaces() -> Vec<InterfaceInfo> {
 ///
 /// - 空字符串：自动挑选物理网卡（推荐用法，等价于「默认走物理网卡」）
 /// - `system`：不做绑定，完全跟随系统路由表
-/// - 其他：按名称匹配网卡
+/// - 其他：按稳定 ID（Windows GUID / Linux 接口名）匹配，兼容旧的名称与 IfIndex
 pub fn binding_for(spec: &str) -> Option<(String, u32)> {
     let spec = spec.trim();
 
@@ -195,8 +199,14 @@ pub fn binding_for(spec: &str) -> Option<(String, u32)> {
             .map(|i| (i.name.clone(), i.index));
     }
 
+    if let Ok(index) = spec.parse::<u32>() {
+        if let Some(i) = list.iter().find(|i| i.index == index) {
+            return Some((i.name.clone(), i.index));
+        }
+    }
+
     list.iter()
-        .find(|i| i.name.eq_ignore_ascii_case(spec))
+        .find(|i| i.id.eq_ignore_ascii_case(spec) || i.guid.eq_ignore_ascii_case(spec) || i.name.eq_ignore_ascii_case(spec))
         .map(|i| (i.name.clone(), i.index))
 }
 
@@ -352,7 +362,8 @@ fn list_linux() -> Vec<InterfaceInfo> {
         if cols.len() < 3 {
             continue;
         }
-        let name = cols[0].to_string();
+        // `ip -br` 对带别名的设备会输出 `eth0@if123`，真实设备名是 @ 之前的部分
+        let name = cols[0].split('@').next().unwrap_or(cols[0]).to_string();
         let state = cols[1];
         let ipv4 = cols[2].split('/').next().unwrap_or("").to_string();
         let is_loopback = name == "lo";
@@ -371,6 +382,8 @@ fn list_linux() -> Vec<InterfaceInfo> {
         let is_tun = arphrd == Some(65534) || looks_like_tun(&name);
 
         list.push(InterfaceInfo {
+            id: name.clone(),
+            guid: String::new(),
             is_tun,
             is_virtual,
             is_up: state.eq_ignore_ascii_case("UP") || state.eq_ignore_ascii_case("UNKNOWN"),
@@ -444,9 +457,9 @@ fn list_windows() -> Vec<InterfaceInfo> {
     // 除名字外还要取接口类型：Virtual / NdisMedium / MediaType / PhysicalMediaType。
     // 其中 NdisMedium == 19（NdisMediumIP）与 MediaType == "IP" 是 TUN 的确切特征，
     // Virtual == True 则是虚拟网卡的标志 —— 都不依赖网卡名字。
-    let script = "Get-NetAdapter | ForEach-Object { $a=$_; \
+    let script = "$OutputEncoding=[System.Text.Encoding]::UTF8; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-NetAdapter | ForEach-Object { $a=$_; \
 $ip=(Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1).IPAddress; \
-\"$($a.Name)`t$($a.ifIndex)`t$($a.Status)`t$($a.InterfaceDescription)`t$ip`t$($a.Virtual)`t$($a.NdisMedium)`t$($a.MediaType)`t$($a.PhysicalMediaType)\" }";
+\"$($a.Name)`t$($a.ifIndex)`t$($a.Status)`t$($a.InterfaceDescription)`t$ip`t$($a.Virtual)`t$($a.NdisMedium)`t$($a.MediaType)`t$($a.PhysicalMediaType)`t$($a.InterfaceGuid)\" }";
 
     let out = match system_command("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
@@ -457,7 +470,8 @@ $ip=(Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorActio
     };
 
     let mut list = Vec::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
+    let stdout = String::from_utf8(out.stdout).unwrap_or_default();
+    for line in stdout.lines() {
         let cols: Vec<&str> = line.trim_end().split('\t').collect();
         if cols.len() < 4 {
             continue;
@@ -480,6 +494,7 @@ $ip=(Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorActio
         let ndis_medium = get(6).parse::<i32>().unwrap_or(-1);
         let media_type = get(7);
         let physical_media = get(8);
+        let guid = get(9).trim_matches('{').trim_matches('}').to_string();
 
         let is_loopback = name.to_ascii_lowercase().contains("loopback")
             || description.to_ascii_lowercase().contains("loopback");
@@ -495,6 +510,8 @@ $ip=(Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorActio
             || (!physical_media.is_empty() && physical_media.eq_ignore_ascii_case("Unspecified"));
 
         list.push(InterfaceInfo {
+            id: if guid.is_empty() { format!("{}", index) } else { format!("{{{guid}}}") },
+            guid: if guid.is_empty() { String::new() } else { format!("{{{guid}}}") },
             is_tun,
             is_virtual,
             is_up,

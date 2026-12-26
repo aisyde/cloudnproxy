@@ -41,13 +41,20 @@ export function initApp() {
   function gotoPage(page) {
     if (!PAGES.has(page)) return;
     state.page = page;
+    syncPageClasses();
+    state.emit('page');
+  }
+
+  // 只按 state.page 同步可见性，不改变路由，供会话初始化恢复当前页使用。
+  // 任何状态/SSE/测速回调都不允许调用 gotoPage。
+  function syncPageClasses() {
+    const page = state.page;
     document.querySelectorAll('.nav[data-page]').forEach((n) => {
       n.classList.toggle('active', n.dataset.page === page);
     });
     document.querySelectorAll('.page').forEach((p) => {
       p.classList.toggle('show', p.id === `page-${page}`);
     });
-    state.emit('page');
   }
 
   function showGate(mode, message = '') {
@@ -191,7 +198,7 @@ export function initApp() {
 
     hideGate();
     state.authMode = 'ready';
-    gotoPage(state.page || 'overview');
+    syncPageClasses();
     updateSseIndicator('connecting');
     void events.start();
     sync.alignAll().catch(() => {});

@@ -136,6 +136,8 @@ pub fn egress_dto(e: &EgressInfo) -> EgressInfoDto {
 pub fn interface_dto(i: &InterfaceInfo) -> InterfaceInfoDto {
     InterfaceInfoDto {
         name: i.name.clone(),
+        id: i.id.clone(),
+        guid: i.guid.clone(),
         index: i.index,
         ipv4: i.ipv4.clone(),
         description: i.description.clone(),

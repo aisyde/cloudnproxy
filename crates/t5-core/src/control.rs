@@ -639,6 +639,9 @@ impl Controller {
     }
 
     async fn egress(&self, cfg: &Config) -> EgressInfo {
+        if cfg.chain_enabled && !cfg.chain_addr.trim().is_empty() {
+            return EgressInfo::default();
+        }
         let target_ip = crate::config::host_part(&cfg.upstream_addr());
         if target_ip.is_empty() {
             return EgressInfo::default();
@@ -1227,9 +1230,33 @@ impl Controller {
             })
             .collect();
 
-        let mut candidate = current;
+        let mut candidate = current.clone();
         candidate.resolve_domain = domain.trim().to_string();
         candidate.merge_node_ips(&clean_ips);
+
+        // 解析结果没有实质变化时不写盘、不递增 revision、也不广播事件。
+        let mut before_nodes = current.nodes.clone();
+        before_nodes.sort_by(|a, b| (&a.ip, a.port).cmp(&(&b.ip, b.port)));
+        let mut after_nodes = candidate.nodes.clone();
+        after_nodes.sort_by(|a, b| (&a.ip, a.port).cmp(&(&b.ip, b.port)));
+        if current.resolve_domain == candidate.resolve_domain && before_nodes == after_nodes {
+            let effective = self.effective_node().await;
+            let configured_node = candidate.upstream_addr();
+            let revision = candidate.config_revision;
+            let items = candidate.nodes.clone();
+            return Ok(ResolveOutcome {
+                domain: candidate.resolve_domain,
+                resolved_count: 0,
+                resolved_items,
+                nodes: NodeListSnapshot {
+                    items,
+                    configured_node,
+                    effective_node: effective,
+                    revision,
+                },
+            });
+        }
+
         candidate.config_revision = Self::next_revision(candidate.config_revision)?;
 
         self.write_config_disk(&candidate)?;
@@ -1776,8 +1803,8 @@ impl Controller {
         }
     }
 
-    /// 单节点结果原子落盘：在持久化锁内把探测结果与新 `config_revision` 一次写盘，
-    /// 成功后才更新内存节点结果；返回 `(更新后的 Node, 新 revision)`，不触碰任务计数与事件。
+    /// 单节点结果写入运行时节点状态：持久化锁内按“非空合并”更新内存节点，不改主配置、
+    /// 不递增 `config_revision`、不写盘；返回 `(更新后的 Node, 当前 revision)`。
     async fn store_node_result_guarded(
         &self,
         ip: &str,
@@ -1796,12 +1823,35 @@ impl Controller {
         if let Some(n) = candidate.nodes.iter_mut().find(|n| n.ip.trim_matches(|c| c == '[' || c == ']') == clean_ip && n.port == port) {
             n.latency_ms = res.latency_ms;
             n.speed_mbps = res.speed_mbps;
-            n.region = res.region.clone();
-            n.entry_isp = res.entry_isp.clone();
-            n.exit_ip = res.exit_ip.clone();
-            n.exit_region = res.exit_region.clone();
-            n.exit_isp = res.exit_isp.clone();
-            n.exit_asn = res.exit_asn.clone();
+
+            // 辅助地理字段按“非空合并”处理：本轮查询为空时保留上次的非空结果。
+            if !res.region.trim().is_empty() {
+                n.region = res.region.clone();
+            }
+            if !res.entry_isp.trim().is_empty() {
+                n.entry_isp = res.entry_isp.clone();
+            }
+
+            if !res.exit_ip.trim().is_empty() {
+                let exit_ip_changed = n.exit_ip != res.exit_ip;
+                n.exit_ip = res.exit_ip.clone();
+                if exit_ip_changed {
+                    // 新出口 IP 未查到归属信息时清空同组旧值，避免新 IP + 旧归属地错配。
+                    n.exit_region = res.exit_region.clone();
+                    n.exit_isp = res.exit_isp.clone();
+                    n.exit_asn = res.exit_asn.clone();
+                } else {
+                    if !res.exit_region.trim().is_empty() {
+                        n.exit_region = res.exit_region.clone();
+                    }
+                    if !res.exit_isp.trim().is_empty() {
+                        n.exit_isp = res.exit_isp.clone();
+                    }
+                    if !res.exit_asn.trim().is_empty() {
+                        n.exit_asn = res.exit_asn.clone();
+                    }
+                }
+            }
             n.measured_at = Some(logbuf::now_secs());
             updated = Some(n.clone());
         }
@@ -1809,8 +1859,6 @@ impl Controller {
             return Err(CoreError::NotFound(format!("节点 {ip}:{port} 已不在节点库中")));
         };
 
-        candidate.config_revision = Self::next_revision(candidate.config_revision)?;
-        self.write_config_disk(&candidate)?;
         *self.cfg.lock().await = candidate.clone();
         drop(_pg);
         self.sync_engine_nodes(&candidate.nodes).await;
@@ -2638,7 +2686,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn batch_empty_and_save_failure_counting() {
+    async fn batch_empty_and_store_result_does_not_change_revision() {
         let dir = test_dir("batch-empty");
         let ctrl = make_controller(base_test_config(), &dir);
         assert!(matches!(
@@ -2661,33 +2709,26 @@ mod tests {
             latency_ms: Some(12),
             ..Default::default()
         };
-        ctrl2.inject_save_failure(1);
         let gen = ctrl2.data_generation();
-        let err = ctrl2
-            .store_node_result_guarded("1.2.3.4", 443, &res, gen)
-            .await
-            .unwrap_err();
-        assert_eq!(err.kind(), CoreErrorKind::SaveFailed);
-        assert_eq!(ctrl2.config().await.config_revision, 1, "写盘失败不得递增内存 revision");
-        assert_eq!(
-            ctrl2.config().await.nodes[0].speed_mbps,
-            Some(10.0),
-            "写盘失败不得覆盖内存探测结果"
-        );
-        assert_eq!(Config::load(&ctrl2.config_path_buf()).unwrap().config_revision, 1);
-
         let (node, rev) = ctrl2
             .store_node_result_guarded("1.2.3.4", 443, &res, gen)
             .await
             .unwrap();
         assert_eq!(node.speed_mbps, Some(123.0));
-        assert_eq!(rev, 2);
+        assert_eq!(rev, 1, "测速结果不得推进 config_revision");
+        assert_eq!(ctrl2.config().await.config_revision, 1);
+        assert_eq!(Config::load(&ctrl2.config_path_buf()).unwrap().config_revision, 1);
+        assert_eq!(
+            ctrl2.config().await.nodes[0].speed_mbps,
+            Some(123.0),
+            "测速结果应更新内存节点状态"
+        );
 
         cleanup_dir(&dir);
     }
 
     #[tokio::test]
-    async fn single_benchmark_persist_failure_vs_node_unreachable() {
+    async fn single_benchmark_unreachable_keeps_revision() {
         let dir = test_dir("single-bench");
         let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let closed_port = closed_listener.local_addr().unwrap().port();
@@ -2698,40 +2739,7 @@ mod tests {
         n.port = closed_port;
         cfg.nodes = vec![n];
         let ctrl = make_controller(cfg, &dir);
-        let mut v1_rx = ctrl.v1_events.subscribe();
-
-        // 持久化失败 -> Err(SaveFailed)、任务 Failed、发布 benchmark-done、不递增 revision
-        ctrl.inject_save_failure(1);
-        let res = tokio::time::timeout(
-            Duration::from_secs(30),
-            ctrl.benchmark_one_v1("127.0.0.1", closed_port),
-        )
-        .await
-        .expect("单节点测速不应超时");
-        assert_eq!(res.unwrap_err().kind(), CoreErrorKind::SaveFailed);
-
-        let run = ctrl.latest_benchmark_run().await.unwrap();
-        assert_eq!(run.status, BenchmarkStatus::Failed);
-        assert!(run.error.is_some());
-        assert!(run.finished_at_ms.is_some());
-        assert_eq!(run.completed, 0, "保存失败不更新任务计数");
-        assert!(!ctrl.bench_running.load(Ordering::SeqCst));
-        assert!(ctrl.active_benchmark_id().await.is_none());
-        assert_eq!(ctrl.revision().await, 1);
-
-        let mut saw_done_failed = false;
-        let mut saw_node_updated = false;
-        while let Ok(ev) = v1_rx.try_recv() {
-            match ev {
-                V1Event::BenchmarkDone(r) if r.status == BenchmarkStatus::Failed => saw_done_failed = true,
-                V1Event::NodeUpdated { .. } => saw_node_updated = true,
-                _ => {}
-            }
-        }
-        assert!(saw_done_failed, "失败任务也必须发布终态 benchmark-done");
-        assert!(!saw_node_updated, "保存失败不得发布成功 node-updated 事件");
-
-        // 节点不可达 -> Ok(BenchResult with error)、任务 Completed（failed 计数 +1）、正常持久化
+        // 节点不可达 -> Ok(BenchResult with error)、任务 Completed（failed 计数 +1）、且不推进 revision。
         let res2 = tokio::time::timeout(
             Duration::from_secs(30),
             ctrl.benchmark_one_v1("127.0.0.1", closed_port),
@@ -2750,10 +2758,10 @@ mod tests {
         assert_eq!(run2.kind, BenchmarkKind::Single);
         assert_eq!(run2.only_missing, None);
         assert!(!run2.auto_pick);
-        assert_eq!(ctrl.revision().await, 2);
+        assert_eq!(ctrl.revision().await, 1);
         let loaded = Config::load(&ctrl.config_path_buf()).unwrap();
-        assert_eq!(loaded.config_revision, 2);
-        assert_eq!(loaded.nodes[0].latency_ms, res2.latency_ms);
+        assert_eq!(loaded.config_revision, 1);
+        assert_eq!(loaded.nodes[0].latency_ms, None, "测速结果只写运行时状态，不写主配置");
 
         cleanup_dir(&dir);
     }
