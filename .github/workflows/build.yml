@@ -111,8 +111,21 @@ jobs:
         shell: pwsh
         run: "& .github/scripts/smoke-windows.ps1 -BinaryPath target/release/t5d.exe"
 
-  # 每个平台只上传一个一体包：后端二进制 + 完整生产 Web 文件。
-  # Windows 使用 zip，Linux 使用 tar.gz；ARM64 在 GitHub 原生 ARM runner 上构建。
+      - name: 验证 Windows 自动配置脚本
+        shell: pwsh
+        run: |
+          $configPath = Join-Path $env:RUNNER_TEMP 'cloudnproxy-auto-config-test.toml'
+          Remove-Item -LiteralPath $configPath -Force -ErrorAction SilentlyContinue
+          & .\scripts\windows\auto-config.cmd $configPath --no-start
+          if ($LASTEXITCODE -ne 0) { throw "auto-config.cmd 退出码: $LASTEXITCODE" }
+          $text = Get-Content -LiteralPath $configPath -Raw
+          foreach ($needle in @('config_revision = 1', 'auto_start = true', '[web]', 'enabled = true', 'listen = "127.0.0.1:10110"', 'serve_static = true')) {
+            if (-not $text.Contains($needle)) { throw "自动配置缺少: $needle" }
+          }
+
+  # 每个平台只上传一个目录型 artifact：后端二进制 + 完整生产 Web 文件。
+  # upload-artifact 直接压缩目录内容，下载 zip 的顶层就是 t5d(.exe) + web/，不再套内层归档。
+  # ARM64 在 GitHub 原生 ARM runner 上构建。
   build:
     name: 构建 ${{ matrix.name }}
     needs: [check, smoke, smoke-windows]
@@ -124,17 +137,14 @@ jobs:
             name: windows-x64
             target: x86_64-pc-windows-msvc
             binary: target/x86_64-pc-windows-msvc/release/t5d.exe
-            archive: t5d-windows-x64.zip
           - os: ubuntu-22.04
             name: linux-x64
             target: x86_64-unknown-linux-gnu
             binary: target/x86_64-unknown-linux-gnu/release/t5d
-            archive: t5d-linux-x64.tar.gz
           - os: ubuntu-24.04-arm
             name: linux-arm64
             target: aarch64-unknown-linux-gnu
             binary: target/aarch64-unknown-linux-gnu/release/t5d
-            archive: t5d-linux-arm64.tar.gz
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -153,35 +163,27 @@ jobs:
       - name: 构建 t5-daemon（release）
         run: cargo build --release --target ${{ matrix.target }} -p t5-daemon
 
-      - name: 准备 Windows zip 一体包
+      - name: 准备 Windows 一体包目录
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          Add-Type -AssemblyName System.IO.Compression.FileSystem
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $bundleDir = Join-Path $env:RUNNER_TEMP ('bundle-' + '${{ matrix.name }}')
+          $bundleDir = Join-Path (Resolve-Path 'dist').Path ('bundle-' + '${{ matrix.name }}')
           if (Test-Path -LiteralPath $bundleDir) { Remove-Item -LiteralPath $bundleDir -Recurse -Force }
           New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
           Copy-Item '${{ matrix.binary }}' (Join-Path $bundleDir 't5d.exe')
+          Copy-Item 'scripts/windows/auto-config.cmd' (Join-Path $bundleDir 'auto-config.cmd')
           Copy-Item -Recurse -Path 'web' -Destination (Join-Path $bundleDir 'web')
           $testDir = Join-Path $bundleDir 'web/tests'
           if (Test-Path -LiteralPath $testDir) { Remove-Item -LiteralPath $testDir -Recurse -Force }
-          $archive = Join-Path (Resolve-Path 'dist') 't5d-${{ matrix.name }}.zip'
-          Compress-Archive -Path (Join-Path $bundleDir '*') -DestinationPath $archive -Force
-          $zip = [System.IO.Compression.ZipFile]::OpenRead($archive)
-          try {
-            $entries = @($zip.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
-            foreach ($required in @('t5d.exe', 'web/index.html', 'web/runtime-config.js', 'web/css/style.css', 'web/js/main.js', 'web/js/connection.js')) {
-              if ($entries -notcontains $required) { throw "归档缺少: $required" }
-            }
-            if ($entries | Where-Object { $_.StartsWith('web/tests/') }) { throw '归档不应包含前端测试文件' }
-          } finally {
-            $zip.Dispose()
+          foreach ($required in @('t5d.exe', 'auto-config.cmd', 'web/index.html', 'web/runtime-config.js', 'web/css/style.css', 'web/js/main.js', 'web/js/connection.js')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $bundleDir $required) -PathType Leaf)) { throw "包目录缺少: $required" }
           }
-          Remove-Item -LiteralPath $bundleDir -Recurse -Force
+          if (Test-Path -LiteralPath (Join-Path $bundleDir 'web/tests')) { throw '包目录不应包含前端测试文件' }
+          Write-Host "已准备 Windows 目录包: $bundleDir"
 
-      - name: 准备 Linux tar.gz 一体包
+      - name: 准备 Linux 一体包目录
         if: runner.os == 'Linux'
         shell: bash
         run: bash .github/scripts/package-linux.sh '${{ matrix.binary }}' '${{ matrix.name }}'
@@ -190,7 +192,7 @@ jobs:
         uses: actions/upload-artifact@v5
         with:
           name: t5d-${{ matrix.name }}-bundle
-          path: dist/${{ matrix.archive }}
+          path: dist/bundle-${{ matrix.name }}
           if-no-files-found: error
           retention-days: 14
 
@@ -304,7 +306,7 @@ jobs:
             http://127.0.0.1:10110/
           echo "已确认 musl 静态二进制可在 Alpine 中提供健康检查、auth/state 与静态页面"
 
-      - name: 准备 musl tar.gz 一体包
+      - name: 准备 musl 一体包目录
         shell: bash
         run: bash .github/scripts/package-linux.sh target/x86_64-unknown-linux-musl/release/t5d linux-x64-musl
 
@@ -312,6 +314,6 @@ jobs:
         uses: actions/upload-artifact@v5
         with:
           name: t5d-linux-x64-musl-bundle
-          path: dist/t5d-linux-x64-musl.tar.gz
+          path: dist/bundle-linux-x64-musl
           if-no-files-found: error
           retention-days: 14

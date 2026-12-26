@@ -931,6 +931,14 @@ sudo journalctl -u cloudnproxy -b -f   # 首次启动在这里看 stderr 打印�
 
 Windows 原生支持 `t5d.exe`，不需要 WebView2、不需要安装图形库。
 
+**自动配置（cmd）**：Windows 一体包根目录提供 `auto-config.cmd`。把 `t5d.exe`、`web/` 和 `auto-config.cmd` 放在同一目录，双击或在 cmd 中运行：
+
+```cmd
+auto-config.cmd
+```
+
+首次运行会在脚本同目录生成最小 `config.toml`（`config_revision = 1`、`auto_start = true`、`[web] enabled = true` / `listen = "127.0.0.1:10110"`），然后前台启动 `t5d.exe`；已有 `config.toml` 不会被覆盖。`auto-config.cmd --no-start` 只生成配置、不启动，`auto-config.cmd <config.toml 路径>` 可指定配置文件位置。
+
 **手动前台运行**（PowerShell）：
 
 ```powershell

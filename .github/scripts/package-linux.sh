@@ -18,23 +18,19 @@ for file in web/index.html web/runtime-config.js web/css/style.css web/js/main.j
   [[ -s "$file" ]] || { echo "Web 文件不存在或为空: $file" >&2; exit 1; }
 done
 
-stage=$(mktemp -d)
-trap 'rm -rf "$stage"' EXIT
-install -m 0755 "$binary" "$stage/t5d"
-cp -a web "$stage/web"
-rm -rf "$stage/web/tests"
+out="dist/bundle-${name}"
+rm -rf "$out"
+mkdir -p "$out"
+install -m 0755 "$binary" "$out/t5d"
+cp -a web "$out/web"
+rm -rf "$out/web/tests"
 
-mkdir -p dist
-archive="dist/t5d-${name}.tar.gz"
-tar -czf "$archive" -C "$stage" t5d web
-
-listing=$(tar -tzf "$archive")
-for required in t5d web/index.html web/runtime-config.js web/css/style.css web/js/main.js web/js/connection.js; do
-  grep -Fqx "$required" <<<"$listing" || { echo "归档缺少: $required" >&2; exit 1; }
+for file in t5d web/index.html web/runtime-config.js web/css/style.css web/js/main.js web/js/connection.js; do
+  [[ -s "$out/$file" ]] || { echo "包目录缺少: $file" >&2; exit 1; }
 done
-if grep -q '^web/tests/' <<<"$listing"; then
-  echo "归档不应包含前端测试文件" >&2
+if [[ -e "$out/web/tests" ]]; then
+  echo "包目录不应包含前端测试文件" >&2
   exit 1
 fi
 
-echo "已生成并验证 $archive（t5d + Web，$(stat -c %s "$archive") bytes）"
+echo "已准备并验证 $out（t5d + Web，$(du -sb "$out" | cut -f1) bytes）"
