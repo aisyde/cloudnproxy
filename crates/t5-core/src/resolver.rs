@@ -48,6 +48,9 @@ const ECS_SUBNETS: &[(&str, &str)] = &[
     ("广州移动", "183.232.0.0/24"),
 ];
 
+/// 单次完整解析的总时间预算。到点后不再等待慢来源或 ECS。
+const RESOLVE_BUDGET: Duration = Duration::from_secs(8);
+
 /// ip-api.com 的字段选择串（bench 模块拼接 URL 时复用）。
 pub const GEO_FIELDS: &str = "status,country,regionName,city,isp,as,query";
 
@@ -112,6 +115,12 @@ pub struct DohAnswer {
     pub data: String,
 }
 
+#[derive(Debug, Default)]
+struct DohReply {
+    ips: Vec<String>,
+    status: i64,
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
 pub struct GeoInfo {
@@ -150,27 +159,85 @@ impl GeoInfo {
 
 /// 完整解析：常规多源 + 多地域 ECS。
 pub async fn resolve_domain(client: &reqwest::Client, domain: &str) -> ResolveReport {
+    resolve_domain_with(
+        client,
+        domain,
+        [DOH_ALI, DOH_TENCENT, DOH_GOOGLE],
+        ECS_SUBNETS,
+        RESOLVE_BUDGET,
+        true,
+    )
+    .await
+}
+
+async fn resolve_domain_with(
+    client: &reqwest::Client,
+    domain: &str,
+    doh: [&str; 3],
+    ecs_subnets: &[(&str, &str)],
+    budget: Duration,
+    include_system: bool,
+) -> ResolveReport {
     let mut report = ResolveReport::default();
     let mut seen: HashSet<String> = HashSet::new();
+    let deadline = tokio::time::Instant::now() + budget;
 
-    // ---- 第一步：常规多源并发 ----
-    let (ali, tencent, google) = tokio::join!(
-        query_doh(client, DOH_ALI, domain, None),
-        query_doh(client, DOH_TENCENT, domain, None),
-        query_doh(client, DOH_GOOGLE, domain, None),
-    );
-    let sys = system_resolve(domain).await;
+    // ---- 第一步：常规多源并行；DoH 的 NXDOMAIN 共识可提前收口 ----
+    let mut pending: tokio::task::JoinSet<(usize, Option<DohReply>)> = tokio::task::JoinSet::new();
+    for (idx, base) in doh.iter().enumerate() {
+        let client = client.clone();
+        let domain = domain.to_string();
+        let base = base.to_string();
+        pending.spawn(async move { (idx, query_doh(&client, &base, &domain, None).await) });
+    }
+    if include_system {
+        let domain = domain.to_string();
+        pending.spawn(async move {
+            (
+                3,
+                system_resolve(&domain).await.map(|ips| DohReply { ips, status: 0 }),
+            )
+        });
+    }
 
-    for (name, list) in [
-        ("阿里 DoH", ali),
-        ("腾讯 DoH", tencent),
-        ("Google DoH", google),
-        ("系统 DNS", sys),
-    ] {
+    let mut got: [Option<DohReply>; 4] = std::array::from_fn(|_| None);
+    while !pending.is_empty() {
+        let joined = match tokio::time::timeout_at(deadline, pending.join_next()).await {
+            Ok(Some(joined)) => joined,
+            _ => break,
+        };
+        if let Ok((idx, result)) = joined {
+            got[idx] = result;
+        }
+        let nxdomain_sources = got[..3]
+            .iter()
+            .filter(|r| r.as_ref().is_some_and(|x| x.status == 3))
+            .count();
+        let doh_done = got[..3].iter().filter(|r| r.is_some()).count();
+        let has_records = got[..3]
+            .iter()
+            .filter_map(|r| r.as_ref())
+            .any(|r| !r.ips.is_empty());
+        if nxdomain_sources >= 2 || (doh_done == 3 && nxdomain_sources == 3 && !has_records) {
+            pending.abort_all();
+            break;
+        }
+    }
+    pending.abort_all();
+
+    let doh_succeeded = got[..3].iter().filter(|r| r.is_some()).count();
+    let nxdomain_sources = got[..3]
+        .iter()
+        .filter(|r| r.as_ref().is_some_and(|x| x.status == 3))
+        .count();
+    for (idx, name) in ["阿里 DoH", "腾讯 DoH", "Google DoH", "系统 DNS"]
+        .into_iter()
+        .enumerate()
+    {
         let mut count = 0;
-        if let Some(list) = list {
+        if let Some(reply) = got[idx].take() {
             report.succeeded_sources += 1;
-            count = take_new(&mut report.ips, &mut seen, list);
+            count = take_new(&mut report.ips, &mut seen, reply.ips);
         }
         report.sources.push(ResolveSource {
             name: name.to_string(),
@@ -178,35 +245,52 @@ pub async fn resolve_domain(client: &reqwest::Client, domain: &str) -> ResolveRe
         });
     }
 
+    let all_doh_nxdomain = doh_succeeded > 0
+        && nxdomain_sources == doh_succeeded
+        && report.ips.is_empty();
+    if nxdomain_sources >= 2 || all_doh_nxdomain || tokio::time::Instant::now() >= deadline {
+        sort_ips(&mut report.ips);
+        return report;
+    }
+
     // ---- 第二步：ECS 多地域并发 ----
     let mut set = tokio::task::JoinSet::new();
-    for (name, subnet) in ECS_SUBNETS {
+    for (name, subnet) in ecs_subnets {
         let client = client.clone();
         let domain = domain.to_string();
         let label = format!("ECS {name}");
         let subnet = (*subnet).to_string();
         set.spawn(async move {
-            let ips = query_doh(&client, DOH_ALI, &domain, Some(&subnet)).await;
+            let ips = query_doh(&client, DOH_ALI, &domain, Some(&subnet))
+                .await
+                .map(|r| r.ips);
             (label, ips)
         });
     }
-    while let Some(joined) = set.join_next().await {
-        if let Ok((name, Some(list))) = joined {
-            report.succeeded_sources += 1;
-            let count = take_new(&mut report.ips, &mut seen, list);
-            if count > 0 {
-                report.sources.push(ResolveSource { name, count });
+    while !set.is_empty() {
+        match tokio::time::timeout_at(deadline, set.join_next()).await {
+            Ok(Some(Ok((name, Some(list))))) => {
+                report.succeeded_sources += 1;
+                let count = take_new(&mut report.ips, &mut seen, list);
+                if count > 0 {
+                    report.sources.push(ResolveSource { name, count });
+                }
             }
+            Ok(Some(_)) => {}
+            _ => break,
         }
     }
+    set.abort_all();
 
+    sort_ips(&mut report.ips);
     report
-        .ips
-        .sort_by_key(|ip| match ip.parse::<std::net::Ipv4Addr>() {
-            Ok(v4) => (0u8, u32::from(v4)),
-            Err(_) => (1u8, 0u32),
-        });
-    report
+}
+
+fn sort_ips(ips: &mut Vec<String>) {
+    ips.sort_by_key(|ip| match ip.parse::<std::net::Ipv4Addr>() {
+        Ok(v4) => (0u8, u32::from(v4)),
+        Err(_) => (1u8, 0u32),
+    });
 }
 
 /// 把新出现的 IP 追加到 `out`，返回新增数量。
@@ -250,7 +334,7 @@ async fn query_doh(
     base: &str,
     domain: &str,
     ecs: Option<&str>,
-) -> Option<Vec<String>> {
+) -> Option<DohReply> {
     let mut url = format!("{base}?name={domain}&type=A");
     if let Some(subnet) = ecs {
         url.push_str("&edns_client_subnet=");
@@ -271,13 +355,16 @@ async fn query_doh(
     if body.status != 0 && body.status != 3 {
         return None;
     }
-    Some(
-        body.answer
+    let status = body.status;
+    Some(DohReply {
+        status,
+        ips: body
+            .answer
             .into_iter()
             .filter(|a| a.rtype == 1)
             .map(|a| a.data)
             .collect(),
-    )
+    })
 }
 
 async fn system_resolve(domain: &str) -> Option<Vec<String>> {
@@ -374,5 +461,102 @@ mod tests {
         assert_eq!(n1, 2);
         assert_eq!(n2, 1);
         assert_eq!(out.len(), 3);
+    }
+
+    struct MockDoh {
+        base: String,
+        total: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        ecs: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    async fn spawn_mock_doh(status: i64, delay: Duration) -> MockDoh {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let total = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ecs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let total2 = total.clone();
+        let ecs2 = ecs.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let total = total2.clone();
+                let ecs = ecs2.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    total.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if req.contains("edns_client_subnet") {
+                        ecs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let body = format!(r#"{{"Status":{status},"Answer":[]}}"#);
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/dns-json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        MockDoh { base, total, ecs, task }
+    }
+
+    #[tokio::test]
+    async fn nxdomain_consensus_skips_ecs_queries() {
+        let mock = spawn_mock_doh(3, Duration::ZERO).await;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let report = resolve_domain_with(
+            &client,
+            "nxdomain-test.invalid",
+            [mock.base.as_str(); 3],
+            &[("测试", "203.0.113.0/24")],
+            Duration::from_secs(2),
+            false,
+        )
+        .await;
+        assert!(report.ips.is_empty());
+        assert!(report.succeeded_sources >= 2);
+        assert_eq!(mock.ecs.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(mock.total.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        mock.task.abort();
+    }
+
+    #[tokio::test]
+    async fn resolve_budget_caps_slow_sources() {
+        let mock = spawn_mock_doh(0, Duration::from_secs(5)).await;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let report = resolve_domain_with(
+            &client,
+            "slow-test.invalid",
+            [mock.base.as_str(); 3],
+            &[],
+            Duration::from_millis(150),
+            false,
+        )
+        .await;
+        assert!(report.ips.is_empty());
+        assert_eq!(report.succeeded_sources, 0);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        mock.task.abort();
     }
 }

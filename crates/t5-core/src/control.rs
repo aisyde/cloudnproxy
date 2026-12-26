@@ -1948,9 +1948,13 @@ impl Controller {
     }
 
     async fn fetch_latest_release(&self) -> Result<UpdateInfo, CoreError> {
+        self.fetch_latest_release_at(RELEASES_API).await
+    }
+
+    async fn fetch_latest_release_at(&self, api_url: &str) -> Result<UpdateInfo, CoreError> {
         let resp = self
             .client
-            .get(RELEASES_API)
+            .get(api_url)
             .header("Accept", "application/vnd.github+json")
             .send()
             .await
@@ -1963,6 +1967,17 @@ impl Controller {
             })?;
 
         let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            let current = crate::VERSION.to_string();
+            return Ok(UpdateInfo {
+                has_update: false,
+                current: current.clone(),
+                latest: current,
+                url: RELEASES_URL.to_string(),
+                published_at: String::new(),
+                notes: "当前仓库尚无已发布 Release".to_string(),
+            });
+        }
         if !status.is_success() {
             return Err(CoreError::upstream(format!("GitHub 返回 HTTP {status}")));
         }
@@ -2010,7 +2025,8 @@ impl Controller {
 }
 
 /// 本仓库的 Release 接口。
-const RELEASES_API: &str = "https://api.github.com/repos/sdise/cloudnproxy/releases/latest";
+const RELEASES_API: &str = "https://api.github.com/repos/aisyde/cloudnproxy/releases/latest";
+const RELEASES_URL: &str = "https://github.com/aisyde/cloudnproxy/releases";
 
 #[derive(Debug, Deserialize)]
 struct Release {
@@ -3010,6 +3026,59 @@ mod tests {
         *ctrl.update_cache.lock().await = Some((Instant::now(), sentinel.clone()));
         let got = ctrl.check_update().await.unwrap();
         assert_eq!(got.latest, "v0.99.0-cached", "缓存命中不得回源请求 GitHub");
+        cleanup_dir(&dir);
+    }
+
+    async fn spawn_http_once(status_line: &'static str, body: &'static str) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let response = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        });
+        (format!("http://{address}/releases/latest"), task)
+    }
+
+    #[tokio::test]
+    async fn release_latest_404_is_a_successful_no_update() {
+        let dir = test_dir("update-404");
+        let ctrl = make_controller(base_test_config(), &dir);
+        let (url, task) = spawn_http_once("404 Not Found", r#"{"message":"Not Found"}"#).await;
+        let got = ctrl.fetch_latest_release_at(&url).await.unwrap();
+        assert!(!got.has_update);
+        assert_eq!(got.current, crate::VERSION);
+        assert_eq!(got.latest, crate::VERSION);
+        assert_eq!(got.url, RELEASES_URL);
+        assert_eq!(got.published_at, "");
+        assert_eq!(got.notes, "当前仓库尚无已发布 Release");
+        task.await.unwrap();
+        cleanup_dir(&dir);
+    }
+
+    #[tokio::test]
+    async fn release_latest_success_parses_newer_version() {
+        let dir = test_dir("update-success");
+        let ctrl = make_controller(base_test_config(), &dir);
+        let (url, task) = spawn_http_once(
+            "200 OK",
+            r#"{"tag_name":"v99.0.0","html_url":"https://github.com/aisyde/cloudnproxy/releases/tag/v99.0.0","published_at":"2026-01-01T00:00:00Z","body":"notes"}"#,
+        )
+        .await;
+        let got = ctrl.fetch_latest_release_at(&url).await.unwrap();
+        assert!(got.has_update);
+        assert_eq!(got.latest, "v99.0.0");
+        assert_eq!(got.url, "https://github.com/aisyde/cloudnproxy/releases/tag/v99.0.0");
+        assert_eq!(got.published_at, "2026-01-01T00:00:00Z");
+        assert_eq!(got.notes, "notes");
+        task.await.unwrap();
         cleanup_dir(&dir);
     }
 

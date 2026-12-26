@@ -4,10 +4,48 @@ use crate::dto::SpeedUrlDeleteQuery;
 use crate::error::ApiError;
 use axum::extract::{FromRequest, Request};
 use axum::http::header;
+use http_body_util::BodyExt;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use std::time::Duration;
 
 pub const MAX_BODY_BYTES: usize = 1024 * 1024;
+const BODY_DRAIN_LIMIT: usize = 8 * 1024 * 1024;
+const BODY_DRAIN_TIMEOUT: Duration = Duration::from_millis(750);
+
+async fn drain_oversized_body(mut body: axum::body::Body, mut drained: usize) {
+    let deadline = tokio::time::Instant::now() + BODY_DRAIN_TIMEOUT;
+    while drained < BODY_DRAIN_LIMIT {
+        let next = tokio::time::timeout_at(deadline, body.frame()).await;
+        let frame = match next {
+            Ok(Some(Ok(frame))) => frame,
+            _ => break,
+        };
+        if let Ok(data) = frame.into_data() {
+            drained = drained.saturating_add(data.len());
+        }
+    }
+}
+
+async fn read_body_limited(mut body: axum::body::Body) -> Result<axum::body::Bytes, ApiError> {
+    let mut out = Vec::new();
+    loop {
+        match body.frame().await {
+            None => return Ok(out.into()),
+            Some(Err(_)) => return Err(ApiError::payload_too_large()),
+            Some(Ok(frame)) => {
+                let Ok(data) = frame.into_data() else {
+                    continue;
+                };
+                if out.len().saturating_add(data.len()) > MAX_BODY_BYTES {
+                    drain_oversized_body(body, out.len().saturating_add(data.len())).await;
+                    return Err(ApiError::payload_too_large());
+                }
+                out.extend_from_slice(&data);
+            }
+        }
+    }
+}
 
 pub struct ApiJson<T>(pub T);
 
@@ -44,9 +82,7 @@ where
         if !content_type_ok {
             return Err(ApiError::malformed_json());
         }
-        let bytes = axum::body::to_bytes(req.into_body(), MAX_BODY_BYTES)
-            .await
-            .map_err(|_| ApiError::payload_too_large())?;
+        let bytes = read_body_limited(req.into_body()).await?;
         if bytes.iter().all(|b| b.is_ascii_whitespace()) {
             return Err(ApiError::malformed_json());
         }
@@ -310,6 +346,21 @@ mod tests {
             .body(Body::from("{}"))
             .unwrap();
         let err = ApiJson::<Sample>::from_request(req, &()).await.err().unwrap();
+        assert_eq!(err.code, "payload_too_large");
+    }
+
+    #[tokio::test]
+    async fn json_extractor_drains_chunked_oversize_body() {
+        let chunk = axum::body::Bytes::from(vec![b' '; 64 * 1024]);
+        let stream = tokio_stream::iter(
+            (0..20).map(move |_| Ok::<_, std::io::Error>(chunk.clone())),
+        );
+        let req = Request::builder()
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from_stream(stream))
+            .unwrap();
+        let err = ApiJson::<Sample>::from_request(req, &()).await.err().unwrap();
+        assert_eq!(err.status, StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(err.code, "payload_too_large");
     }
 }

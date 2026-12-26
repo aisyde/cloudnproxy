@@ -6,7 +6,7 @@ resolver = "2"
 version = "0.3.0"
 edition = "2021"
 license = "MIT"
-repository = "https://github.com/sdise/cloudnproxy"
+repository = "https://github.com/aisyde/cloudnproxy"
 
 [profile.release]
 opt-level = "s"

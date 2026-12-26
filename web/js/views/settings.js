@@ -78,7 +78,7 @@ export function createSettingsView(ctx) {
       if ($('updateLinkRow')) $('updateLinkRow').hidden = !info?.has_update && !info?.url;
       const link = $('updateLink');
       if (link) {
-        const fallback = 'https://github.com/sdise/cloudnproxy/releases';
+        const fallback = 'https://github.com/aisyde/cloudnproxy/releases';
         let href = fallback;
         try {
           const u = new URL(String(info?.url || ''), fallback);
